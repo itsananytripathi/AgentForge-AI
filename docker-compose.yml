@@ -1,0 +1,33 @@
+services:
+  agentforge-ai:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: agentforge-ai
+    ports:
+      - "127.0.0.1:8501:8501"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - GITHUB_API_TOKEN=${GITHUB_API_TOKEN:-}
+      - AGENTFORGE_DB_PATH=/app/data/agentforge.db
+      - AGENTFORGE_SESSION_SECRET=${AGENTFORGE_SESSION_SECRET:-}
+      - AGENTFORGE_ADMIN_USERNAME=${AGENTFORGE_ADMIN_USERNAME:-}
+      - AGENTFORGE_ADMIN_PASSWORD=${AGENTFORGE_ADMIN_PASSWORD:-}
+    volumes:
+      - ./logs:/app/logs
+      - ./data:/app/data
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import requests; r = requests.get('http://localhost:8501/_stcore/health', timeout=5); r.raise_for_status()"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - agentforge-network
+
+networks:
+  agentforge-network:
+    driver: bridge

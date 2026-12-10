@@ -1,0 +1,91 @@
+# AgentForge-AI Architecture Diagram
+
+```mermaid
+graph TB
+    %% User Layer
+    User[User] -->|"Human-in-the-Loop Approval"| StreamlitApp[Streamlit App]
+
+    %% Application & Security Layer
+    StreamlitApp --> AgentManager[Agent Manager]
+    StreamlitApp --> Dashboard[Execution Dashboard]
+    StreamlitApp -->|"Approved Context Lookup"| Tools[Tool Manager]
+
+    %% Agent Layer
+    AgentManager --> Planner[Planner Agent]
+    AgentManager --> Research[Research Agent]
+    AgentManager --> Coder[Coder Agent]
+    AgentManager --> Reviewer[Reviewer Agent]
+    AgentManager --> Refiner[Refiner Agent]
+    AgentManager --> Report[Report Agent]
+
+    %% Support & Five-Pillar Layers
+    StreamlitApp --> Memory[Memory Manager]
+    StreamlitApp --> Tracking[Workflow Tracker]
+    Reviewer --> Evaluation[Evaluation & Five-Pillar Engine]
+    StreamlitApp --> Logger[Secret-Redacting Logger]
+
+    %% Memory Components
+    Memory --> Conversation[Conversation Memory]
+    Memory --> Task[Task Memory + Retention]
+    Memory --> Context[Agent Context Store]
+
+    %% Tool Components
+    Tools --> WebSearch[Web Search Tool]
+    Tools --> DocSearch[Document Search Tool + Boundary Check]
+    Tools --> GitHub[GitHub Analysis Tool + URL Validation]
+
+    %% Evaluation Components
+    Evaluation --> Accuracy[Accuracy Score]
+    Evaluation --> Completeness[Completeness Score]
+    Evaluation --> Confidence[Confidence Score]
+    Evaluation --> Pillars[Safety / Security / Experience / Compliance / Efficiency]
+
+    %% Tracking Components
+    Tracking --> Traces[Execution Traces]
+    Tracking --> Summary[Workflow Summary]
+    Tracking --> Audit[JSON Audit Trail Export]
+
+    %% Styling
+    classDef user fill:#e1f5ff
+    classDef app fill:#fff4e6
+    classDef agent fill:#f0f9ff
+    classDef memory fill:#f5f5f5
+    classDef tool fill:#fffbeb
+    classDef eval fill:#f0fdf4
+    classDef tracking fill:#fef2f2
+
+    class User user
+    class StreamlitApp,Dashboard app
+    class Planner,Research,Coder,Reviewer,Refiner,Report agent
+    class Memory,Conversation,Task,Context memory
+    class Tools,WebSearch,DocSearch,GitHub tool
+    class Evaluation,Accuracy,Completeness,Confidence,Pillars eval
+    class Tracking,Traces,Summary,Audit tracking
+```
+
+## PNG Export Instructions
+
+To export the Mermaid diagram to PNG:
+
+1. **Using Mermaid Live Editor:**
+   - Visit https://mermaid.live/
+   - Copy the Mermaid code above
+   - Paste into the editor
+   - Click "PNG" button to download
+
+2. **Using CLI (requires mermaid-cli):**
+   ```bash
+   npm install -g @mermaid-js/mermaid-cli
+   mmdc -i architecture.mmd -o architecture.png
+   ```
+
+3. **Using VS Code:**
+   - Install Mermaid Preview extension
+   - Open architecture.mmd
+   - Click preview icon
+   - Right-click and save as PNG
+
+4. **Using Docker:**
+   ```bash
+   docker run --rm -v $(pwd):/data minlag/mermaid-cli -i /data/architecture.mmd -o /data/architecture.png
+   ```
