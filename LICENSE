@@ -19,10 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
--------------------------------------------------------------------------------
-Inherited Component Notice:
-Portions of the foundational base class (`agents/agent_base.py`), logging setup
-(`utils/logger.py`), and initial repository templates originated from
-Multi-Agent-AI-App (Copyright (c) 2025 Gurpreet Kaur, MIT License). See
-THIRD_PARTY_NOTICES.md for the verbatim notice and file-by-file provenance.
