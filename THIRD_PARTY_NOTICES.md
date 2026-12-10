@@ -1,17 +1,20 @@
-# Third-Party Notices and Inherited Component Provenance
+# Third-Party License Notices
 
-AgentForge-AI is created, owned, and maintained by **Anany Tripathi**. While the specialized general-purpose agents (`planner_agent.py`, `research_agent.py`, `coder_agent.py`, `reviewer_agent.py`, `report_agent.py`), `memory/`, `tools/`, `tracking/`, `tests/`, `examples/`, containerization, CI/CD, and five-pillar engineering controls were independently developed by Anany Tripathi, select foundational files originated from or were adapted from the MIT-licensed project **Multi-Agent-AI-App**.
+**AgentForge-AI** is created, owned, and maintained by **Anany Tripathi**.
 
-## Inherited / Adapted Components
+All core platform modules—including the specialized agents (`agents/planner_agent.py`, `agents/research_agent.py`, `agents/coder_agent.py`, `agents/reviewer_agent.py`, `agents/refiner_agent.py`, `agents/report_agent.py`), `agents/__init__.py`, `app.py`, `auth/`, `memory/` (including SQLite persistence and migrations), `tools/`, `tracking/`, `tests/`, `examples/`, Docker/CI configurations, and five-pillar engineering controls—were independently developed or independently rewritten by **Anany Tripathi**.
 
-- `agents/agent_base.py` — Base class structure and OpenAI retry pattern inherited from `Multi-Agent-AI-App`, enhanced with input validation, secret-safe logging, and response normalization.
-- `utils/logger.py` — Base `loguru` configuration inherited from `Multi-Agent-AI-App`, enhanced with secret redaction filtering.
-- `agents/__init__.py`, `agents/refiner_agent.py`, `app.py` — Substantially rewritten and redesigned for AgentForge-AI from the initial v1.0.0 structural pattern.
-- `.gitignore`, `env.example`, `logo.png`, `CODE_OF_CONDUCT.md` — Initial repository configuration/template files (with `CODE_OF_CONDUCT.md` adapted from Contributor Covenant v2.0).
+The third-party notices below apply solely to the specific components that retain adapted or inherited portions of upstream MIT-licensed material.
 
-## Verbatim MIT License Notice (Multi-Agent-AI-App)
+## Components Subject to Upstream MIT Notice
 
-Original repository: https://github.com/GURPREETKAURJETHRA/Multi-Agent-AI-App
+- `agents/agent_base.py` — Core `AgentBase` class structure and retry loop adapted from `Multi-Agent-AI-App` (extended by Anany Tripathi with input validation, prompt-injection screening, secret-safe logging, and response normalization).
+- `utils/logger.py` — Base `loguru` stream and rotating-file configuration adapted from `Multi-Agent-AI-App` (extended by Anany Tripathi with automatic secret redaction).
+- `logo.png` — Static image asset retained from the initial repository.
+
+## Original MIT License Notice
+
+Source: https://github.com/GURPREETKAURJETHRA/Multi-Agent-AI-App
 
 ```text
 MIT License
