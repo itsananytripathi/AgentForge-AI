@@ -1,6 +1,7 @@
 # tracking/execution_trace.py
 
 import time
+import uuid
 from datetime import datetime
 from typing import Any, Dict, Optional
 
@@ -8,11 +9,21 @@ from utils.logger import sanitize_sensitive_data
 
 
 class ExecutionTrace:
-    """Represents a single agent or tool execution trace with secret-safe error recording."""
+    """Represents a single agent or tool execution trace with step ID, attempt, and secret safety."""
 
-    def __init__(self, agent_name: str, input_data: Any):
+    def __init__(
+        self,
+        agent_name: str,
+        input_data: Any,
+        step_id: Optional[str] = None,
+        attempt: int = 1,
+        sequence_number: Optional[int] = None,
+    ):
         self.agent_name = agent_name
         self.input_data = input_data
+        self.step_id: str = step_id or str(uuid.uuid4())
+        self.attempt: int = max(1, int(attempt))
+        self.sequence_number: Optional[int] = sequence_number
         self.output_data: Optional[Any] = None
         self.start_time: Optional[str] = None
         self.end_time: Optional[str] = None
@@ -44,6 +55,9 @@ class ExecutionTrace:
     def to_dict(self) -> Dict[str, Any]:
         """Convert trace to dictionary."""
         return {
+            "step_id": self.step_id,
+            "attempt": self.attempt,
+            "sequence_number": self.sequence_number,
             "agent_name": self.agent_name,
             "input_data": self.input_data,
             "output_data": self.output_data,

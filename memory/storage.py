@@ -1,5 +1,6 @@
 # memory/storage.py
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -9,11 +10,15 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from utils.logger import logger, sanitize_sensitive_data
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class StorageError(RuntimeError):
     """Raised when persistent database operations fail safely."""
+
+
+class IdempotencyConflictError(ValueError):
+    """Raised when an idempotency key is reused with a different logical payload."""
 
 
 def _migrate_v1(conn: sqlite3.Connection) -> None:
@@ -103,11 +108,117 @@ def _migrate_v1(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v2(conn: sqlite3.Connection) -> None:
+    """Add monotonic workflow_events table and idempotent operation_executions ledger (Schema v2)."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS workflow_events (
+            workflow_id TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            step_id TEXT,
+            attempt INTEGER,
+            timestamp TEXT NOT NULL,
+            details TEXT NOT NULL,
+            metadata_json TEXT NOT NULL,
+            PRIMARY KEY (workflow_id, seq)
+        )
+        """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_workflow_events_owner ON workflow_events(owner_id, workflow_id, seq)"
+    )
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS operation_executions (
+            idempotency_key TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL,
+            workflow_id TEXT,
+            step_id TEXT,
+            operation_name TEXT NOT NULL,
+            payload_hash TEXT NOT NULL,
+            status TEXT NOT NULL,
+            attempt_count INTEGER NOT NULL DEFAULT 1,
+            result_json TEXT,
+            error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_op_exec_owner_wf ON operation_executions(owner_id, workflow_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_op_exec_status ON operation_executions(status, updated_at)"
+    )
+
+    # Backfill existing v1 audit_events_json entries into workflow_events sequentially
+    cur = conn.execute("SELECT workflow_id, owner_id, audit_events_json FROM workflows")
+    for row in cur.fetchall():
+        wf_id = row["workflow_id"]
+        owner_id = row["owner_id"]
+        try:
+            events = json.loads(row["audit_events_json"] or "[]")
+        except (TypeError, ValueError):
+            events = []
+        for idx, evt in enumerate(events, 1):
+            seq = int(evt.get("seq", idx))
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO workflow_events (
+                    workflow_id, owner_id, seq, event_type, step_id,
+                    attempt, timestamp, details, metadata_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    wf_id,
+                    owner_id,
+                    seq,
+                    str(evt.get("event_type", "audit_event")),
+                    evt.get("step_id"),
+                    evt.get("attempt"),
+                    str(evt.get("timestamp", datetime.now().isoformat())),
+                    sanitize_sensitive_data(evt.get("details", "")),
+                    json.dumps(evt.get("metadata", {}), default=str),
+                ),
+            )
+
+
+def hash_operation_payload(payload: Any) -> str:
+    """Compute a stable SHA-256 digest of a JSON-canonicalized operation payload."""
+    canonical = json.dumps(payload, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def make_idempotency_key(
+    owner_id: str,
+    workflow_id: Optional[str],
+    step_id: Optional[str],
+    operation_name: str,
+    payload: Any,
+) -> str:
+    """Build a deterministic logical idempotency key for workflow steps or tool calls."""
+    digest = hash_operation_payload(
+        {
+            "owner_id": owner_id,
+            "workflow_id": workflow_id or "",
+            "step_id": step_id or "",
+            "operation": operation_name,
+            "payload": payload,
+        }
+    )
+    return f"op:{operation_name}:{digest[:32]}"
+
+
 MIGRATIONS: List[Tuple[int, str, Callable[[sqlite3.Connection], None]]] = [
     (
         1,
         "Initial schema for users, sessions, memory, and workflow tracking",
         _migrate_v1,
+    ),
+    (
+        2,
+        "Add monotonic workflow_events and idempotent operation_executions ledger",
+        _migrate_v2,
     ),
 ]
 
@@ -127,6 +238,7 @@ class SQLiteRepository:
             self._conn.row_factory = sqlite3.Row
             with self._lock:
                 self._conn.execute("PRAGMA foreign_keys = ON")
+                self._conn.execute("PRAGMA busy_timeout = 10000")
                 if db_path != ":memory:":
                     self._conn.execute("PRAGMA journal_mode = WAL")
                 self._run_migrations()
@@ -467,6 +579,344 @@ class SQLiteRepository:
                     f"Failed to clear agent contexts: {sanitize_sensitive_data(str(exc))}"
                 ) from exc
 
+    def append_workflow_event(
+        self,
+        workflow_id: str,
+        owner_id: str,
+        event_type: str,
+        details: str,
+        metadata: Optional[Dict[str, Any]] = None,
+        step_id: Optional[str] = None,
+        attempt: Optional[int] = None,
+        timestamp: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Atomically allocate the next monotonic per-workflow seq and persist the audit event."""
+        ts = timestamp or datetime.now().isoformat()
+        safe_details = sanitize_sensitive_data(details)
+        meta = metadata or {}
+        with self._lock:
+            try:
+                with self._conn:
+                    cur = self._conn.execute(
+                        "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM workflow_events WHERE workflow_id = ?",
+                        (workflow_id,),
+                    )
+                    row = cur.fetchone()
+                    next_seq = int(row["max_seq"]) + 1 if row else 1
+                    self._conn.execute(
+                        """
+                        INSERT INTO workflow_events (
+                            workflow_id, owner_id, seq, event_type, step_id,
+                            attempt, timestamp, details, metadata_json
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            workflow_id,
+                            owner_id,
+                            next_seq,
+                            event_type,
+                            step_id,
+                            attempt,
+                            ts,
+                            safe_details,
+                            json.dumps(meta, default=str),
+                        ),
+                    )
+                event: Dict[str, Any] = {
+                    "seq": next_seq,
+                    "timestamp": ts,
+                    "event_type": event_type,
+                    "details": safe_details,
+                    "metadata": meta,
+                }
+                if step_id is not None:
+                    event["step_id"] = step_id
+                if attempt is not None:
+                    event["attempt"] = attempt
+                return event
+            except sqlite3.Error as exc:
+                raise StorageError(
+                    f"Failed to append workflow event: {sanitize_sensitive_data(str(exc))}"
+                ) from exc
+
+    def load_workflow_events(
+        self, workflow_id: str, owner_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Load per-workflow audit events strictly ordered by monotonic sequence number."""
+        with self._lock:
+            try:
+                if owner_id is not None:
+                    cur = self._conn.execute(
+                        """
+                        SELECT seq, event_type, step_id, attempt, timestamp, details, metadata_json
+                        FROM workflow_events
+                        WHERE workflow_id = ? AND owner_id = ?
+                        ORDER BY seq ASC
+                        """,
+                        (workflow_id, owner_id),
+                    )
+                else:
+                    cur = self._conn.execute(
+                        """
+                        SELECT seq, event_type, step_id, attempt, timestamp, details, metadata_json
+                        FROM workflow_events
+                        WHERE workflow_id = ?
+                        ORDER BY seq ASC
+                        """,
+                        (workflow_id,),
+                    )
+                events: List[Dict[str, Any]] = []
+                for row in cur.fetchall():
+                    evt: Dict[str, Any] = {
+                        "seq": int(row["seq"]),
+                        "timestamp": row["timestamp"],
+                        "event_type": row["event_type"],
+                        "details": row["details"],
+                        "metadata": json.loads(row["metadata_json"]),
+                    }
+                    if row["step_id"] is not None:
+                        evt["step_id"] = row["step_id"]
+                    if row["attempt"] is not None:
+                        evt["attempt"] = int(row["attempt"])
+                    events.append(evt)
+                return events
+            except sqlite3.Error as exc:
+                raise StorageError(
+                    f"Failed to load workflow events: {sanitize_sensitive_data(str(exc))}"
+                ) from exc
+
+    # --- Idempotent operation ledger ---
+
+    def begin_operation(
+        self,
+        idempotency_key: str,
+        owner_id: str,
+        operation_name: str,
+        payload_hash: str,
+        *,
+        workflow_id: Optional[str] = None,
+        step_id: Optional[str] = None,
+        retry_on_uncertain: bool = False,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """Register or inspect a logical operation atomically.
+
+        Returns tuple (action, record) where action is one of:
+        - 'execute': new or safely retried attempt marked 'pending'
+        - 'cached_success': operation already succeeded; reuse stored result
+        - 'in_flight': another concurrent execution is currently 'pending'
+        - 'uncertain': previous execution ended with uncertain external outcome
+        """
+        now = datetime.now().isoformat()
+        with self._lock:
+            try:
+                with self._conn:
+                    cur = self._conn.execute(
+                        """
+                        SELECT idempotency_key, owner_id, workflow_id, step_id, operation_name,
+                               payload_hash, status, attempt_count, result_json, error,
+                               created_at, updated_at
+                        FROM operation_executions
+                        WHERE idempotency_key = ?
+                        """,
+                        (idempotency_key,),
+                    )
+                    existing = cur.fetchone()
+                    if existing is None:
+                        self._conn.execute(
+                            """
+                            INSERT INTO operation_executions (
+                                idempotency_key, owner_id, workflow_id, step_id, operation_name,
+                                payload_hash, status, attempt_count, result_json, error,
+                                created_at, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, 'pending', 1, NULL, NULL, ?, ?)
+                            """,
+                            (
+                                idempotency_key,
+                                owner_id,
+                                workflow_id,
+                                step_id,
+                                operation_name,
+                                payload_hash,
+                                now,
+                                now,
+                            ),
+                        )
+                        return (
+                            "execute",
+                            {
+                                "idempotency_key": idempotency_key,
+                                "owner_id": owner_id,
+                                "workflow_id": workflow_id,
+                                "step_id": step_id,
+                                "operation_name": operation_name,
+                                "payload_hash": payload_hash,
+                                "status": "pending",
+                                "attempt_count": 1,
+                                "result": None,
+                                "error": None,
+                            },
+                        )
+
+                    if existing["owner_id"] != owner_id:
+                        raise IdempotencyConflictError(
+                            "Idempotency key belongs to another owner."
+                        )
+                    if existing["payload_hash"] != payload_hash:
+                        raise IdempotencyConflictError(
+                            f"Idempotency key '{idempotency_key}' reused with mismatched payload."
+                        )
+
+                    record = {
+                        "idempotency_key": existing["idempotency_key"],
+                        "owner_id": existing["owner_id"],
+                        "workflow_id": existing["workflow_id"],
+                        "step_id": existing["step_id"],
+                        "operation_name": existing["operation_name"],
+                        "payload_hash": existing["payload_hash"],
+                        "status": existing["status"],
+                        "attempt_count": int(existing["attempt_count"]),
+                        "result": (
+                            json.loads(existing["result_json"])
+                            if existing["result_json"] is not None
+                            else None
+                        ),
+                        "error": existing["error"],
+                        "created_at": existing["created_at"],
+                        "updated_at": existing["updated_at"],
+                    }
+                    status = existing["status"]
+                    if status == "succeeded":
+                        return ("cached_success", record)
+                    if status == "pending":
+                        return ("in_flight", record)
+                    if status == "uncertain" and not retry_on_uncertain:
+                        return ("uncertain", record)
+
+                    next_attempt = int(existing["attempt_count"]) + 1
+                    self._conn.execute(
+                        """
+                        UPDATE operation_executions
+                        SET status = 'pending',
+                            attempt_count = ?,
+                            error = NULL,
+                            updated_at = ?
+                        WHERE idempotency_key = ?
+                        """,
+                        (next_attempt, now, idempotency_key),
+                    )
+                    record["status"] = "pending"
+                    record["attempt_count"] = next_attempt
+                    record["error"] = None
+                    record["updated_at"] = now
+                    return ("execute", record)
+            except IdempotencyConflictError:
+                raise
+            except sqlite3.Error as exc:
+                raise StorageError(
+                    f"Failed to begin idempotent operation: {sanitize_sensitive_data(str(exc))}"
+                ) from exc
+
+    def complete_operation(
+        self,
+        idempotency_key: str,
+        status: str,
+        *,
+        result: Optional[Any] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        """Finalize an idempotent operation as 'succeeded', 'failed', or 'uncertain'."""
+        if status not in {"succeeded", "failed", "uncertain"}:
+            raise ValueError(f"Unsupported operation status: {status}")
+        now = datetime.now().isoformat()
+        safe_error = sanitize_sensitive_data(error) if error is not None else None
+        result_json = json.dumps(result, default=str) if result is not None else None
+        with self._lock:
+            try:
+                with self._conn:
+                    self._conn.execute(
+                        """
+                        UPDATE operation_executions
+                        SET status = ?, result_json = ?, error = ?, updated_at = ?
+                        WHERE idempotency_key = ?
+                        """,
+                        (status, result_json, safe_error, now, idempotency_key),
+                    )
+            except sqlite3.Error as exc:
+                raise StorageError(
+                    f"Failed to complete idempotent operation: {sanitize_sensitive_data(str(exc))}"
+                ) from exc
+
+    def get_operation(self, idempotency_key: str) -> Optional[Dict[str, Any]]:
+        """Retrieve an idempotency ledger record by key."""
+        with self._lock:
+            try:
+                cur = self._conn.execute(
+                    """
+                    SELECT idempotency_key, owner_id, workflow_id, step_id, operation_name,
+                           payload_hash, status, attempt_count, result_json, error,
+                           created_at, updated_at
+                    FROM operation_executions
+                    WHERE idempotency_key = ?
+                    """,
+                    (idempotency_key,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                return {
+                    "idempotency_key": row["idempotency_key"],
+                    "owner_id": row["owner_id"],
+                    "workflow_id": row["workflow_id"],
+                    "step_id": row["step_id"],
+                    "operation_name": row["operation_name"],
+                    "payload_hash": row["payload_hash"],
+                    "status": row["status"],
+                    "attempt_count": int(row["attempt_count"]),
+                    "result": (
+                        json.loads(row["result_json"])
+                        if row["result_json"] is not None
+                        else None
+                    ),
+                    "error": row["error"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                }
+            except sqlite3.Error as exc:
+                raise StorageError(
+                    f"Failed to load operation record: {sanitize_sensitive_data(str(exc))}"
+                ) from exc
+
+    def recover_interrupted_operations(
+        self,
+        owner_id: Optional[str] = None,
+        workflow_id: Optional[str] = None,
+    ) -> int:
+        """Transition interrupted 'pending' operations to 'uncertain' after a restart/crash."""
+        now = datetime.now().isoformat()
+        clauses = ["status = 'pending'"]
+        params: List[Any] = [now, "Interrupted before completion; outcome uncertain"]
+        if owner_id is not None:
+            clauses.append("owner_id = ?")
+            params.append(owner_id)
+        if workflow_id is not None:
+            clauses.append("workflow_id = ?")
+            params.append(workflow_id)
+        where_sql = " AND ".join(clauses)
+        with self._lock:
+            try:
+                with self._conn:
+                    cur = self._conn.execute(
+                        f"UPDATE operation_executions SET status = 'uncertain', updated_at = ?, error = ? WHERE {where_sql}",
+                        tuple(params),
+                    )
+                    return int(cur.rowcount)
+            except sqlite3.Error as exc:
+                raise StorageError(
+                    f"Failed to recover interrupted operations: {sanitize_sensitive_data(str(exc))}"
+                ) from exc
+
     # --- Workflow operations ---
 
     def save_workflow(self, owner_id: str, workflow: Dict[str, Any]) -> None:
@@ -541,8 +991,17 @@ class SQLiteRepository:
                 active: Dict[str, Dict[str, Any]] = {}
                 history: List[Dict[str, Any]] = []
                 for row in cur.fetchall():
+                    wf_id = row["workflow_id"]
+                    table_events = self.load_workflow_events(
+                        wf_id, owner_id=row["owner_id"]
+                    )
+                    audit_events = (
+                        table_events
+                        if table_events
+                        else json.loads(row["audit_events_json"])
+                    )
                     wf: Dict[str, Any] = {
-                        "workflow_id": row["workflow_id"],
+                        "workflow_id": wf_id,
                         "owner_id": row["owner_id"],
                         "workflow_name": row["workflow_name"],
                         "task_description": row["task_description"],
@@ -551,11 +1010,11 @@ class SQLiteRepository:
                         "duration": row["duration"],
                         "status": row["status"],
                         "execution_traces": json.loads(row["traces_json"]),
-                        "audit_events": json.loads(row["audit_events_json"]),
+                        "audit_events": audit_events,
                         "metadata": json.loads(row["metadata_json"]),
                     }
                     if row["status"] == "in_progress":
-                        active[row["workflow_id"]] = wf
+                        active[wf_id] = wf
                     else:
                         history.append(wf)
 
@@ -574,10 +1033,17 @@ class SQLiteRepository:
                 with self._conn:
                     if owner_id is not None:
                         self._conn.execute(
+                            "DELETE FROM workflow_events WHERE workflow_id IN (SELECT workflow_id FROM workflows WHERE owner_id = ? AND status != 'in_progress')",
+                            (owner_id,),
+                        )
+                        self._conn.execute(
                             "DELETE FROM workflows WHERE owner_id = ? AND status != 'in_progress'",
                             (owner_id,),
                         )
                     else:
+                        self._conn.execute(
+                            "DELETE FROM workflow_events WHERE workflow_id IN (SELECT workflow_id FROM workflows WHERE status != 'in_progress')"
+                        )
                         self._conn.execute(
                             "DELETE FROM workflows WHERE status != 'in_progress'"
                         )
@@ -620,6 +1086,8 @@ class SQLiteRepository:
                         "conversations",
                         "tasks",
                         "agent_contexts",
+                        "workflow_events",
+                        "operation_executions",
                         "workflows",
                     ):
                         cur = self._conn.execute(
