@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Reliability & Resilience Architecture (`resilience/`)**:
+  - `resilience/retry.py` & `resilience/policies.py`: Centralized `RetryPolicy`, `ResilienceConfig`, `FailureCategory` classification (failing fast on 400/401/403/404; retrying 429 with `Retry-After` respect, 5xx, timeouts, and transient connection errors), exponential backoff with random jitter, non-idempotent side-effect retry exclusion, and workflow-wide `RetryBudget` via `resilience/context.py`
+  - `resilience/circuit_breaker.py`: In-process thread-safe `CircuitBreaker` (`CLOSED`, `OPEN`, `HALF_OPEN`) and `CircuitBreakerRegistry` isolating external OpenAI and per-tool breakers while capping concurrent `HALF_OPEN` recovery probes
+  - `resilience/evaluation.py`: Reproducible evaluation benchmark (`evaluate_reliability_suite()`, `write_evaluation_reports()`) generating `reports/benchmark_results.json` and `EVALUATION_REPORT.md` with clear separation between mocked baseline, simulated fault-injection, and opt-in live API modes
+- **Bounded Workflow Orchestration (`tracking/orchestrator.py`)**: `WorkflowRunner`, `WorkflowExecutionLimits`, `RefinementLoopConfig`, and `WorkflowRunContext` enforcing workflow timeouts, per-agent timeouts, maximum step caps, cooperative cancellation, terminal state accuracy (`completed`, `failed`, `timed_out`, `cancelled`), partial trace preservation, and bounded Reviewer–Refiner stop conditions
+- **SQLite Schema v2 Idempotency & Monotonic Sequencing (`memory/storage.py`, `tracking/`)**: Added `workflow_events` table with atomic per-workflow monotonic `seq` numbering and `operation_executions` ledger (`pending`, `succeeded`, `failed`, `uncertain`) with crash recovery (`recover_interrupted_operations()`), plus `step_id`, `attempt`, and `sequence_number` on `ExecutionTrace`
+- **Untrusted Tool Input/Output Gate (`tools/tool_manager.py`)**: Strict per-tool `ToolInputSchema` / `FieldRule` validation (type/range, shell metacharacters, path traversal, prompt-injection directives), output truncation caps (`max_output_chars`), `format_untrusted_context()` fencing, and idempotent replay / uncertain outcome safeguards
+- **Reliability & Fault-Injection Test Suite (`tests/test_reliability_resilience.py`)**: Added 22 tests (+3 subtests) covering transient 429/500/503 retries, permanent 401/403/400 fail-fast, retry budgets, circuit breaker transitions & concurrent probes, workflow/agent timeouts, cancellation, bounded refinement stop reasons, SQLite Schema v2 migration/rollback/concurrency/idempotency, untrusted tool gating, and benchmark outputs
+
 ### Changed
 - **Independent Component Rebuilds**:
   - `agents/agent_base.py`: Independently designed and implemented `AgentBase` with `AgentExecutionConfig`, isolated `OpenAI` client instantiation, explicit request timeouts, exponential backoff retries, response normalization, input/injection validation, and mock LLM support

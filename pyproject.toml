@@ -56,7 +56,7 @@ Repository = "https://github.com/itsananytripathi/AgentForge-AI"
 Issues = "https://github.com/itsananytripathi/AgentForge-AI/issues"
 
 [tool.setuptools]
-packages = ["agents", "auth", "memory", "tools", "tracking", "utils"]
+packages = ["agents", "auth", "memory", "resilience", "tools", "tracking", "utils"]
 
 [tool.setuptools.package-data]
 "*" = ["*.md", "*.txt"]

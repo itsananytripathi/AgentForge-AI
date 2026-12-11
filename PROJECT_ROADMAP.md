@@ -80,15 +80,17 @@
 - Better code generation with context
 - Improved workflow efficiency
 
-### 4.2 Memory Persistence ✅ (SQLite v1 Implemented; PostgreSQL Planned)
+### 4.2 Memory Persistence & Reliability ✅ (SQLite Schema v2 Implemented; PostgreSQL Planned)
 
-**Implemented in v3.1 (SQLiteRepository):**
-- [x] SQLite persistent storage (`memory/storage.py`) with schema versioning (`schema_migrations`)
-- [x] Persistent conversations, tasks, agent contexts, workflows, users, and hashed sessions
+**Implemented in v3.x (`SQLiteRepository` & `resilience/`):**
+- [x] SQLite persistent storage (`memory/storage.py`) with schema versioning (`schema_migrations`, Schema v2)
+- [x] Persistent conversations, tasks, agent contexts, workflows, users, hashed sessions, monotonic `workflow_events`, and `operation_executions` idempotency ledger
 - [x] User data isolation (`owner_id`) and one-click data deletion (`delete_owner_data()`)
+- [x] Centralized retry policies with jitter, `Retry-After` handling, workflow retry budgets, in-process circuit breakers (`CLOSED`/`OPEN`/`HALF_OPEN`), bounded workflow limits, and untrusted tool schema gating
 
 **Future Multi-Node Enhancements:**
 - [ ] Add PostgreSQL repository backend for multi-instance deployments
+- [ ] Add distributed Redis backend for multi-replica circuit breakers and sessions
 - [ ] Implement memory export/import archive bundles
 
 **Expected Impact:**
@@ -350,5 +352,5 @@ We are currently prioritizing:
 
 ---
 
-**Last Updated:** June 13, 2026  
-**Next Review:** September 2026
+**Last Updated:** December 11, 2026  
+**Next Review:** Q1 2027
