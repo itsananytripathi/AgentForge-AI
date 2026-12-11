@@ -254,9 +254,9 @@ class TestComplianceAndEfficiency(unittest.TestCase):
 
     @patch("agents.agent_base.OpenAI")
     def test_agent_base_retries_and_redacts_error_on_exhaustion(self, mock_openai_cls):
-        """AgentBase must retry configured attempts with timeout and redact secrets on failure."""
+        """AgentBase must retry configured transient errors with timeout and redact secrets on failure."""
         mock_client = Mock()
-        mock_client.chat.completions.create.side_effect = RuntimeError(
+        mock_client.chat.completions.create.side_effect = ConnectionError(
             "Upstream error using sk-secret-9999999999999"
         )
         mock_openai_cls.return_value = mock_client
