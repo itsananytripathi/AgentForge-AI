@@ -2,7 +2,7 @@ name: CI/CD Pipeline
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main, develop, 'feature/**' ]
   pull_request:
     branches: [ main, develop ]
 
@@ -28,16 +28,16 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run Black
-        run: black --check agents/ auth/ memory/ tools/ tracking/ utils/ tests/ app.py
+        run: black --check agents/ auth/ memory/ resilience/ tools/ tracking/ utils/ tests/ app.py
 
       - name: Run isort
-        run: isort --check-only agents/ auth/ memory/ tools/ tracking/ utils/ tests/ app.py
+        run: isort --check-only agents/ auth/ memory/ resilience/ tools/ tracking/ utils/ tests/ app.py
 
       - name: Run Flake8
-        run: flake8 agents/ auth/ memory/ tools/ tracking/ utils/ tests/ app.py --count --select=E9,F63,F7,F82 --show-source --statistics
+        run: flake8 agents/ auth/ memory/ resilience/ tools/ tracking/ utils/ tests/ app.py --count --select=E9,F63,F7,F82 --show-source --statistics
 
       - name: Run mypy
-        run: mypy app.py agents/ auth/ memory/ tools/ tracking/ utils/ --ignore-missing-imports
+        run: mypy app.py agents/ auth/ memory/ resilience/ tools/ tracking/ utils/ --ignore-missing-imports
 
   test:
     name: Run Tests
@@ -60,7 +60,7 @@ jobs:
 
       - name: Run tests with coverage
         run: |
-          pytest tests/ -v --cov=agents --cov=auth --cov=memory --cov=tools --cov=tracking --cov=utils --cov-report=xml --cov-report=html
+          pytest tests/ -v --cov=agents --cov=auth --cov=memory --cov=resilience --cov=tools --cov=tracking --cov=utils --cov-report=xml --cov-report=html
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4
@@ -124,4 +124,4 @@ jobs:
         run: docker build -t agentforge-ai:${{ github.sha }} .
 
       - name: Test Docker image
-        run: docker run --rm agentforge-ai:${{ github.sha }} python -c "import agents, auth, memory, tools, tracking; print('Import successful')"
+        run: docker run --rm agentforge-ai:${{ github.sha }} python -c "import agents, auth, memory, resilience, tools, tracking; print('Import successful')"

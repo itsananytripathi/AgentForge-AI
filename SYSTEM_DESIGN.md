@@ -84,28 +84,42 @@ AgentForge-AI integrates five engineering pillars across its existing layers rat
 
 1. **Safety**
    - *Human-in-the-loop confirmation:* Sidebar execution confirmation in `app.py` and `sensitive=True` / `approved=True` gating in `ToolManager.execute_tool()`.
-   - *Input & boundary checks:* `AgentBase.validate_text_input()` enforces non-empty strings, strips control characters, rejects prompt-injection override patterns, and caps prompt inputs (`max_input_chars = 20000`).
-   - *Controlled failure recovery:* `_run_agent_step()` in `app.py` records failed traces and marks both workflow and task statuses as `"failed"` without losing partial execution history.
+   - *Bounded execution & refinement:* `WorkflowRunner` (`tracking/orchestrator.py`) enforces workflow duration caps, per-agent step timeouts, maximum step counts, cancellation checks, terminal state separation (`completed`, `failed`, `timed_out`, `cancelled`), and bounded `Reviewer -> Refiner` stop rules (`max_rounds`, insignificant improvement, unchanged outputs) preserving the best valid intermediate output.
+   - *Input & boundary checks:* `AgentBase.validate_text_input()` and `ToolManager._validate_tool_inputs()` enforce strict schemas, strip control characters, reject prompt-injection override directives and shell metacharacters, and cap prompt/tool payload sizes.
 
 2. **Security**
    - *Authentication & RBAC:* `AuthManager` (`auth/auth_manager.py`) hashes passwords with `bcrypt`, issues SHA-256 hashed time-bounded session tokens, enforces brute-force lockout, and validates `admin` vs. `user` RBAC across UI views, Admin Console, and `ToolManager`.
-   - *User isolation:* All persisted conversations, tasks, agent contexts, and workflows are scoped by `owner_id` inside `SQLiteRepository`.
-   - *Secret redaction:* `utils/logger.py` (`sanitize_sensitive_data()` + `loguru` patcher) redacts OpenAI keys, GitHub tokens, Bearer headers, and credential assignments from logs, traces, persisted messages, and UI errors.
-   - *Path & URL safety:* `DocumentSearchTool._is_path_allowed()` prevents directory traversal (`../`) outside `search_directory` and blocks `.env`, `.git`, and private key extensions; `GitHubAnalysisTool` enforces strict owner/repo URL matching.
+   - *User isolation:* All persisted conversations, tasks, agent contexts, workflows, `workflow_events`, and `operation_executions` are scoped by `owner_id` inside `SQLiteRepository`.
+   - *Secret redaction:* `utils/logger.py` (`sanitize_sensitive_data()` + `loguru` patcher) redacts OpenAI keys, GitHub tokens, Bearer headers, and credential assignments from logs, traces, retry error messages, persisted messages, and UI errors.
+   - *Untrusted tool boundary & URL safety:* `ToolManager.format_untrusted_context()` wraps retrieved data in explicit untrusted markers; `DocumentSearchTool._is_path_allowed()` prevents directory traversal (`../`) and blocks `.env`/private keys; `GitHubAnalysisTool` enforces strict owner/repo URL matching.
 
 3. **Experience**
    - *Authenticated workspace:* Clean Initial Admin Setup, Sign-In, Registration, Logout, and Admin Console tabs in `app.py`.
-   - *Progress & transparency:* `app.py` renders a live `st.progress` bar, step-by-step spinner labels (`Step 1/5`, etc.), API-key configuration status, and readable error alerts.
-   - *Observability:* `display_dashboard()` surfaces status, duration, execution order, evaluation scores, five-pillar metrics, and expandable per-agent traces.
+   - *Progress & transparency:* `app.py` renders live `st.progress`, step labels, sidebar Execution Limit controls, refinement stop reasons, circuit-breaker telemetry expanders, and non-leaking termination reasons on timeouts/cancellations.
+   - *Observability:* `display_dashboard()` surfaces status, duration, step IDs, retry attempt counts, execution order, evaluation scores, and five-pillar indicators.
 
 4. **Compliance**
-   - *Audit trails:* `WorkflowTracker` persists timestamped `audit_events` (`workflow_started`, `human_approval`, `tool_executed`, `agent_executed`, `workflow_ended`) to SQLite and exports sanitized JSON records via `export_audit_trail()`.
-   - *Retention & deletion:* `SQLiteRepository` uses schema versioning (`schema_migrations`, Schema v1), bounded retention (`max_history`, `max_tasks`, `max_messages`), and `delete_user_data()` for user-requested data erasure. No external regulatory certification is claimed.
+   - *Monotonic audit trails:* `SQLiteRepository.append_workflow_event()` atomically assigns strictly monotonically increasing per-workflow sequence numbers (`seq = 1, 2, 3, ...`) independent of wall-clock skew, linking `step_id` and `attempt` metadata and exporting sanitized JSON via `WorkflowTracker.export_audit_trail()`.
+   - *Idempotency & data governance:* Schema v2 adds `operation_executions` (`pending`, `succeeded`, `failed`, `uncertain`) with crash recovery (`recover_interrupted_operations()`), bounded retention (`max_history`, `max_tasks`, `max_messages`), and `delete_user_data()` for user-requested erasure. No external regulatory certification is claimed.
 
 5. **Efficiency**
-   - *DRY workflow orchestration:* `_run_agent_step()` eliminates duplicated orchestration logic across all four workflows in `app.py`.
-   - *Database & caching:* SQLite WAL mode with indexed `owner_id` queries plus `ToolManager(enable_cache=True)` caching deterministic successful tool responses (`cache_hits` telemetry).
-   - *Fail-fast checks:* `AgentBase.call_openai()` validates `OPENAI_API_KEY` presence before entering retry loops; `AgentContextStore` persists execution counts and success rates.
+   - *Centralized retry budgets & circuit breakers:* `resilience/retry.py` classifies transient vs. permanent errors (failing fast on 400/401/403/404), honors `Retry-After` headers with exponential backoff + jitter, enforces shared workflow `RetryBudget`, and opens in-process `CircuitBreaker` state (`CLOSED` / `OPEN` / `HALF_OPEN`) per provider/tool to avoid retry storms.
+   - *Database & caching:* SQLite WAL mode (`PRAGMA busy_timeout = 10000`) with indexed queries plus deterministic caching limited strictly to idempotent read-only tools.
+
+## Reliability & Resilience Architecture (v3.x)
+
+1. **Centralized Retry Engine (`resilience/retry.py`, `resilience/policies.py`):**
+   - Classifies exceptions into `FailureCategory` (`TRANSIENT`, `RATE_LIMIT`, `TIMEOUT`, `SERVER_ERROR`, `AUTH_ERROR`, `INVALID_REQUEST`, `CIRCUIT_OPEN`, `BUDGET_EXCEEDED`, `NON_RETRYABLE`).
+   - Automatically retries only classified retryable failures on idempotent operations (`idempotent=True`); side-effecting (`side_effecting=True`) tools never auto-retry.
+   - Workflow-wide `RetryBudget` propagated via `contextvars` (`resilience/context.py`) prevents nested multiplication across `AgentBase` and `ToolManager`.
+2. **In-Process Circuit Breakers (`resilience/circuit_breaker.py`):**
+   - `CircuitBreakerRegistry` isolates independent breakers (`openai`, `tool:web_search`, `tool:github_analysis`, custom tools).
+   - Transitions `CLOSED -> OPEN` on consecutive availability failures (timeouts, 429, 5xx, transport errors) while ignoring permanent client validation/auth errors (`400`, `401`, `403`, `404`), and limits `HALF_OPEN` recovery probes via `half_open_max_calls`.
+3. **Idempotent Execution Ledger & Schema v2 (`memory/storage.py`):**
+   - `make_idempotency_key()` derives deterministic SHA-256 keys bound to `(owner_id, workflow_id, step_id, operation_name, payload)`.
+   - `begin_operation()` / `complete_operation()` detect duplicate replays, concurrent `in_flight` collisions, mismatched payload conflicts (`IdempotencyConflictError`), and `uncertain` timeout outcomes (refusing unsafe auto-replay for external side effects).
+4. **Reproducible Evaluation (`resilience/evaluation.py`):**
+   - Benchmark reports ([reports/benchmark_results.json](reports/benchmark_results.json), [EVALUATION_REPORT.md](EVALUATION_REPORT.md)) explicitly separate `mocked_benchmark`, `simulated_fault_injection`, and opt-in `real_api_integration` results.
 
 ---
 
@@ -661,7 +675,7 @@ docker-compose up
 
 ## Conclusion
 
-AgentForge AI implements a robust, modular architecture for multi-agent workflows with memory, standalone tool modules, quantitative evaluation scoring, and execution tracking capabilities. The system is designed for extensibility, observability, and maintainability.
+AgentForge AI implements a modular architecture for multi-agent workflows with SQLite Schema v2 persistent memory, centralized retry policies, per-provider/tool circuit breakers, bounded workflow limits, monotonic event sequencing, idempotent operation tracking, untrusted tool input gating, and quantitative evaluation scoring. Single-instance deployment assumptions apply to SQLite storage and in-process circuit breakers.
 
 ## Attribution & Ownership
 

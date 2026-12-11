@@ -28,18 +28,23 @@ AgentForge-AI follows a layered architecture (see [architecture.mmd](architectur
 User (Authenticated Session + Human-in-the-Loop Approval)
   -> Streamlit UI & Execution Dashboard (app.py)
        ├── AuthManager (auth/) -> bcrypt hashing, hashed session tokens, RBAC (Admin / User)
+       ├── WorkflowRunner (tracking/orchestrator.py) -> bounded limits, cancellation, Reviewer-Refiner stop rules
+       ├── Resilience Layer (resilience/) -> centralized retries/jitter, RetryBudget, CircuitBreakerRegistry, evaluation
        ├── AgentManager (agents/) -> Planner / Research / Coder / Reviewer / Refiner / Report
-       ├── ToolManager (tools/) -> WebSearchTool / DocumentSearchTool / GitHubAnalysisTool
+       ├── ToolManager (tools/) -> WebSearchTool / DocumentSearchTool / GitHubAnalysisTool + schema/idempotency gate
        ├── MemoryManager (memory/) -> ConversationMemory / TaskMemory / AgentContextStore
-       ├── WorkflowTracker (tracking/) -> ExecutionTrace + JSON Audit Trail Export
-       ├── SQLiteRepository (memory/storage.py) -> Versioned SQLite persistence (owner-isolated)
+       ├── WorkflowTracker (tracking/) -> ExecutionTrace (step_id, attempt) + monotonic seq Audit Trail
+       ├── SQLiteRepository (memory/storage.py) -> Schema v2 persistence (owner-isolated + idempotency ledger)
        └── Secret-Redacting Logger (utils/logger.py)
 ```
 
-### Persistent Memory, Authentication & Tool Management
-- **SQLite Persistent Memory (`memory/storage.py`, `memory/`)**: Versioned SQLite schema (`schema_migrations`, Schema v1) persisting conversations, tasks, agent contexts, workflows, users, and hashed sessions across restarts via configurable `AGENTFORGE_DB_PATH` (default `data/agentforge.db`). All records are owner-scoped (`owner_id`) with configurable retention and one-click user data deletion.
+### Persistent Memory, Resilience, Authentication & Tool Management
+- **SQLite Persistent Memory & Idempotency (`memory/storage.py`, `memory/`)**: Versioned SQLite schema (`schema_migrations`, Schema v2) persisting conversations, tasks, agent contexts, workflows, monotonically sequenced `workflow_events`, an idempotent `operation_executions` ledger (`pending` / `succeeded` / `failed` / `uncertain`), users, and hashed sessions via `AGENTFORGE_DB_PATH` (default `data/agentforge.db`). Includes interrupted operation recovery (`recover_interrupted_operations()`), owner scoping (`owner_id`), retention limits, and one-click user data deletion.
+- **Centralized Retry & Circuit Breaker Resilience (`resilience/`)**: Failure classification (fail-fast 400/401/403/404 vs. retryable 429 with `Retry-After`, 5xx, timeouts, connection drops), exponential backoff + jitter, workflow-wide `RetryBudget` preventing retry storms, and per-provider/per-tool in-process `CircuitBreaker` (`CLOSED` / `OPEN` / `HALF_OPEN` with concurrent recovery-probe caps).
+- **Bounded Workflow Execution (`tracking/orchestrator.py`)**: `WorkflowRunner` enforces configurable workflow duration caps, per-agent step timeouts, step limits, cancellation checks, clear terminal states (`completed`, `failed`, `timed_out`, `cancelled`), partial trace preservation, and bounded Reviewer–Refiner convergence (preserving single-pass default `max_rounds=1`, with stop reasons and best intermediate result retention when iterative rounds are enabled).
 - **Authentication & RBAC (`auth/auth_manager.py`)**: Multi-user registration and login using `bcrypt` password hashing, SHA-256 hashed time-bounded session tokens, brute-force login lockout, no hardcoded default admin credentials (first-time UI Admin setup or `AGENTFORGE_ADMIN_USERNAME`/`AGENTFORGE_ADMIN_PASSWORD`), and `admin` vs. `user` RBAC enforced across UI views, Admin Console, and `ToolManager`.
-- **Tool Management (`tools/tool_manager.py`)**: Dynamic `register_tool()` / `get_available_tools()`, custom tool dispatch, RBAC permission verification, `sensitive=True` human approval gating, `allowed_tools` allowlists, and deterministic result caching.
+- **Untrusted Tool Gate & Management (`tools/tool_manager.py`)**: Strict per-tool input schema validation (`ToolInputSchema`), dangerous shell/path/injection checks, output size clamping (`max_output_chars`), untrusted context fencing (`format_untrusted_context()`), non-idempotent side-effect retry/cache guards, `sensitive=True` human approval gating, `allowed_tools` allowlists, and circuit-breaker telemetry.
+- **Evaluation & Benchmark Framework (`resilience/evaluation.py`)**: Reproducible JSON + Markdown reports ([EVALUATION_REPORT.md](EVALUATION_REPORT.md), [reports/benchmark_results.json](reports/benchmark_results.json)) separating deterministic mocked baselines, simulated fault-injection scenarios, and strictly opt-in live API probes.
 - **Evaluation Engine (`agents/reviewer_agent.py`)**: Extracts `accuracy_score`, `completeness_score`, and `confidence_score` (clamped to `[0.0, 1.0]`) and computes five-pillar runtime telemetry via `evaluate_workflow_pillars()`.
 
 ## Five Engineering Pillars
@@ -99,19 +104,21 @@ The container runs as a non-root user (`appuser`) with persistent volumes mounte
 Run unit, integration, persistence, auth/RBAC, Playwright UI, and static validation checks:
 
 ```bash
-pytest tests/ -v --cov=agents --cov=auth --cov=memory --cov=tools --cov=tracking --cov=utils
-black --check agents/ auth/ memory/ tools/ tracking/ utils/ tests/ app.py
-isort --check-only agents/ auth/ memory/ tools/ tracking/ utils/ tests/ app.py
-flake8 agents/ auth/ memory/ tools/ tracking/ utils/ tests/ app.py --count --select=E9,F63,F7,F82 --show-source --statistics
-mypy app.py agents/ auth/ memory/ tools/ tracking/ utils/ --ignore-missing-imports
+pytest tests/ -v --cov=agents --cov=auth --cov=memory --cov=resilience --cov=tools --cov=tracking --cov=utils
+black --check agents/ auth/ memory/ resilience/ tools/ tracking/ utils/ tests/ app.py
+isort --check-only agents/ auth/ memory/ resilience/ tools/ tracking/ utils/ tests/ app.py
+flake8 agents/ auth/ memory/ resilience/ tools/ tracking/ utils/ tests/ app.py --count --select=E9,F63,F7,F82 --show-source --statistics
+mypy app.py agents/ auth/ memory/ resilience/ tools/ tracking/ utils/ --ignore-missing-imports
 ```
 
 ### Current Limitations
-- Single-node SQLite persistence (`data/agentforge.db`) is suited for single-instance or small-team deployments; multi-replica horizontal scaling would require migrating `SQLiteRepository` to PostgreSQL and shared Redis sessions.
-- External LLM calls require a valid `OPENAI_API_KEY`; automated unit and Playwright UI tests mock LLM (`AGENTFORGE_MOCK_LLM=1` for UI tests) and HTTP calls.
+- Single-node SQLite persistence (`data/agentforge.db`) and in-process `CircuitBreakerRegistry` are suited for single-instance deployments; multi-replica horizontal scaling would require migrating `SQLiteRepository` to PostgreSQL and shared Redis/DB circuit-breaker + session state.
+- `WebSearchTool` and `GitHubAnalysisTool` remain standalone/API-capable modules registered in `ToolManager`; only `DocumentSearchTool` is wired into the Streamlit workflow UI sidebar toggle.
+- Synchronous `ThreadPoolExecutor` step timeouts stop waiting on runaway steps when deadlines expire, but underlying blocked I/O threads depend on socket/request timeouts to exit cleanly.
+- External LLM calls require a valid `OPENAI_API_KEY`; automated unit, fault-injection, and Playwright UI tests mock LLM (`AGENTFORGE_MOCK_LLM=1` for UI tests) and HTTP calls unless `AGENTFORGE_RUN_LIVE_EVAL=1` is explicitly opted in.
 - No regulatory certification (SOC 2, HIPAA, GDPR legal attestation) is claimed; audit logs and deletion controls are engineering foundations only.
 
-See [TESTING_REPORT.md](TESTING_REPORT.md), [TEST_COVERAGE_REPORT.md](TEST_COVERAGE_REPORT.md), and [PRODUCTION_READINESS_REPORT.md](PRODUCTION_READINESS_REPORT.md) for verified results.
+See [TESTING_REPORT.md](TESTING_REPORT.md), [TEST_COVERAGE_REPORT.md](TEST_COVERAGE_REPORT.md), [EVALUATION_REPORT.md](EVALUATION_REPORT.md), and [PRODUCTION_READINESS_REPORT.md](PRODUCTION_READINESS_REPORT.md) for verified results.
 
 ## Documentation
 

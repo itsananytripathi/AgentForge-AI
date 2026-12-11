@@ -2,7 +2,6 @@
 
 import json
 import os
-import time
 from typing import Any, Callable, Dict, Optional
 
 import streamlit as st
@@ -12,9 +11,15 @@ from agents import AgentManager
 from agents.reviewer_agent import ReviewerAgent
 from auth import AuthError, AuthManager, PermissionDeniedError
 from memory import MemoryManager, SQLiteRepository
+from resilience import CircuitBreakerRegistry, ResilienceConfig
 from tools import ToolManager
-from tracking import WorkflowTracker
-from utils.logger import logger, sanitize_sensitive_data
+from tracking import (
+    RefinementLoopConfig,
+    WorkflowExecutionLimits,
+    WorkflowRunContext,
+    WorkflowRunner,
+    WorkflowTracker,
+)
 
 # Load environment variables from .env if present
 load_dotenv()
@@ -27,27 +32,32 @@ def _get_repository() -> SQLiteRepository:
         "repository" not in st.session_state
         or st.session_state.get("_db_path") != db_path
     ):
-        st.session_state.repository = SQLiteRepository(db_path=db_path)
+        repo = SQLiteRepository(db_path=db_path)
+        repo.recover_interrupted_operations()
+        st.session_state.repository = repo
         st.session_state._db_path = db_path
     return st.session_state.repository  # type: ignore[no-any-return]
-
-
-def _get_auth_manager(repo: SQLiteRepository) -> AuthManager:
-    """Return AuthManager backed by the shared repository."""
-    if (
-        "auth_manager" not in st.session_state
-        or st.session_state.auth_manager.repository is not repo
-    ):
-        st.session_state.auth_manager = AuthManager(repository=repo)
-    return st.session_state.auth_manager  # type: ignore[no-any-return]
 
 
 def _get_user_managers(
     repo: SQLiteRepository, owner_id: str, auth_manager: AuthManager
 ) -> tuple[AgentManager, MemoryManager, WorkflowTracker, ToolManager]:
     """Return user-isolated MemoryManager and WorkflowTracker plus shared Agent/Tool managers."""
+    if "resilience_config" not in st.session_state:
+        st.session_state.resilience_config = ResilienceConfig.from_env()
+    if "circuit_registry" not in st.session_state:
+        st.session_state.circuit_registry = CircuitBreakerRegistry()
+
+    res_cfg: ResilienceConfig = st.session_state.resilience_config
+    breaker_reg: CircuitBreakerRegistry = st.session_state.circuit_registry
+
     if "agent_manager" not in st.session_state:
-        st.session_state.agent_manager = AgentManager(max_retries=3, verbose=True)
+        st.session_state.agent_manager = AgentManager(
+            max_retries=res_cfg.openai_retry_policy.max_attempts,
+            verbose=True,
+            circuit_registry=breaker_reg,
+            resilience_config=res_cfg,
+        )
 
     if (
         "memory_manager" not in st.session_state
@@ -64,10 +74,14 @@ def _get_user_managers(
     if (
         "tool_manager" not in st.session_state
         or st.session_state.tool_manager.auth_manager is not auth_manager
+        or st.session_state.tool_manager.repository is not repo
     ):
         st.session_state.tool_manager = ToolManager(
             github_api_token=os.getenv("GITHUB_API_TOKEN"),
             auth_manager=auth_manager,
+            repository=repo,
+            circuit_registry=breaker_reg,
+            resilience_config=res_cfg,
         )
 
     return (
@@ -76,6 +90,16 @@ def _get_user_managers(
         st.session_state.workflow_tracker,
         st.session_state.tool_manager,
     )
+
+
+def _get_auth_manager(repo: SQLiteRepository) -> AuthManager:
+    """Return AuthManager backed by the shared repository."""
+    if (
+        "auth_manager" not in st.session_state
+        or st.session_state.auth_manager.repository is not repo
+    ):
+        st.session_state.auth_manager = AuthManager(repository=repo)
+    return st.session_state.auth_manager  # type: ignore[no-any-return]
 
 
 def _render_auth_gate(auth_manager: AuthManager) -> Optional[Dict[str, Any]]:
@@ -166,57 +190,28 @@ def _run_agent_step(
     execute_fn: Callable[[Any], Any],
     progress_bar: Any,
     progress_value: float,
+    runner: Optional[WorkflowRunner] = None,
+    run_ctx: Optional[WorkflowRunContext] = None,
 ) -> Optional[Any]:
-    """Execute one agent step with timing, memory persistence, error recovery, and tracing."""
-    agent = agent_manager.get_agent(agent_key)
-    memory_manager.initialize_agent(agent_key)
+    """Execute one agent step with timing, bounded limits, memory persistence, and tracing."""
+    active_runner = runner or WorkflowRunner()
+    active_ctx = run_ctx or active_runner.create_context(workflow_id, task_id)
 
     with st.spinner(spinner_text):
-        start_time = time.perf_counter()
-        try:
-            result = execute_fn(agent)
-            elapsed = time.perf_counter() - start_time
-
-            metadata: Dict[str, Any] = {}
-            stored_output = result
-            if isinstance(result, dict) and "evaluation_scores" in result:
-                metadata["evaluation_scores"] = result["evaluation_scores"]
-                stored_output = result.get("review", "")
-
-            workflow_tracker.add_agent_execution(
-                workflow_id,
-                agent_label,
-                trace_input,
-                stored_output,
-                success=True,
-                metadata=metadata,
-                duration_seconds=elapsed,
-            )
-            memory_manager.record_agent_execution(agent_key, success=True)
-            memory_manager.add_task_result(task_id, agent_key, result)
-            memory_manager.add_conversation_message(
-                "system", str(stored_output), agent_label
-            )
-            progress_bar.progress(progress_value)
-            return result
-        except Exception as exc:
-            elapsed = time.perf_counter() - start_time
-            safe_error = sanitize_sensitive_data(str(exc))
-            st.error(f"{agent_label} failed: {safe_error}")
-            logger.error(f"{agent_label} Error: {safe_error}")
-            workflow_tracker.add_agent_execution(
-                workflow_id,
-                agent_label,
-                trace_input,
-                None,
-                success=False,
-                error=safe_error,
-                duration_seconds=elapsed,
-            )
-            memory_manager.record_agent_execution(agent_key, success=False)
-            workflow_tracker.end_workflow(workflow_id, "failed")
-            memory_manager.update_task_status(task_id, "failed")
-            return None
+        result = active_runner.run_agent_step(
+            ctx=active_ctx,
+            agent_manager=agent_manager,
+            memory_manager=memory_manager,
+            workflow_tracker=workflow_tracker,
+            agent_key=agent_key,
+            agent_label=agent_label,
+            trace_input=trace_input,
+            execute_fn=execute_fn,
+            on_error=lambda err: st.error(f"{agent_label} halted: {err}"),
+        )
+    if result is not None:
+        progress_bar.progress(progress_value)
+    return result
 
 
 def _render_review_section(
@@ -262,6 +257,7 @@ def _gather_optional_tool_context(
         "document_search",
         approved=True,
         session_token=session_token,
+        workflow_id=workflow_id,
         query=query,
         max_results=3,
     )
@@ -271,11 +267,7 @@ def _gather_optional_tool_context(
         f"document_search executed (success={doc_result.get('success')}, cached={doc_result.get('cached', False)})",
     )
     if doc_result.get("success") and doc_result.get("results"):
-        snippets = [
-            f"File: {item['file_path']} ({item['matches']} match(es))"
-            for item in doc_result["results"]
-        ]
-        return "Local Workspace References:\n" + "\n".join(snippets)
+        return tool_manager.format_untrusted_context("document_search", doc_result)
     return ""
 
 
@@ -380,6 +372,41 @@ def main() -> None:
         value=False,
         help="Uses DocumentSearchTool within the workspace root (read-only, cached).",
     )
+    res_cfg: ResilienceConfig = st.session_state.resilience_config
+    with st.sidebar.expander("Reliability & Execution Limits", expanded=False):
+        wf_timeout = st.number_input(
+            "Max Workflow Timeout (s)",
+            min_value=10.0,
+            max_value=600.0,
+            value=float(res_cfg.max_workflow_duration_seconds),
+            step=10.0,
+        )
+        agent_timeout = st.number_input(
+            "Per-Agent Timeout (s)",
+            min_value=5.0,
+            max_value=300.0,
+            value=float(res_cfg.per_agent_timeout_seconds),
+            step=5.0,
+        )
+        max_refine_rounds = st.number_input(
+            "Refinement Rounds",
+            min_value=1,
+            max_value=3,
+            value=int(res_cfg.max_refinement_rounds),
+            step=1,
+            help="Default 1 preserves single-pass Reviewer -> Refiner execution.",
+        )
+        st.session_state._workflow_limits = WorkflowExecutionLimits(
+            max_workflow_duration_seconds=float(wf_timeout),
+            per_agent_timeout_seconds=float(agent_timeout),
+            max_workflow_steps=int(res_cfg.max_workflow_steps),
+            workflow_retry_budget=int(res_cfg.workflow_retry_budget),
+        )
+        st.session_state._refinement_loop_config = RefinementLoopConfig(
+            max_rounds=int(max_refine_rounds),
+            min_quality_improvement=float(res_cfg.min_quality_improvement),
+        )
+
     api_configured = bool(os.getenv("OPENAI_API_KEY")) or (
         os.getenv("AGENTFORGE_MOCK_LLM") == "1"
     )
@@ -456,8 +483,16 @@ def main() -> None:
                 workflow_tracker,
                 recent[0]["workflow_id"],
                 tool_manager=tool_manager,
+                agent_manager=agent_manager,
                 confirm_execution=confirm_execution,
             )
+
+
+def _get_workflow_controls() -> tuple[WorkflowRunner, RefinementLoopConfig]:
+    """Return configured WorkflowRunner and bounded RefinementLoopConfig from session."""
+    limits = st.session_state.get("_workflow_limits") or WorkflowExecutionLimits()
+    loop_cfg = st.session_state.get("_refinement_loop_config") or RefinementLoopConfig()
+    return WorkflowRunner(limits=limits), loop_cfg
 
 
 def _authorize_workflow_start(
@@ -523,6 +558,8 @@ def research_workflow(
         )
         combined_context = "\n\n".join(filter(None, [context, tool_ctx]))
         progress = st.progress(0.0)
+        runner, loop_cfg = _get_workflow_controls()
+        run_ctx = runner.create_context(workflow_id, task_id)
 
         plan = _run_agent_step(
             agent_manager=agent_manager,
@@ -539,6 +576,8 @@ def research_workflow(
             ),
             progress_bar=progress,
             progress_value=0.2,
+            runner=runner,
+            run_ctx=run_ctx,
         )
         if plan is None:
             return
@@ -560,53 +599,39 @@ def research_workflow(
             ),
             progress_bar=progress,
             progress_value=0.4,
+            runner=runner,
+            run_ctx=run_ctx,
         )
         if research_notes is None:
             return
         st.subheader("Research Notes:")
         st.write(research_notes)
 
-        review_result = _run_agent_step(
-            agent_manager=agent_manager,
-            memory_manager=memory_manager,
-            workflow_tracker=workflow_tracker,
-            workflow_id=workflow_id,
-            task_id=task_id,
-            agent_key="reviewer",
-            agent_label="Reviewer Agent",
-            spinner_text="Step 3/5: Reviewing research...",
-            trace_input={"content": research_notes},
-            execute_fn=lambda a: a.execute(
-                content=research_notes, task=f"Research on {topic}"
-            ),
-            progress_bar=progress,
-            progress_value=0.6,
-        )
-        if review_result is None:
+        with st.spinner("Steps 3-4/5: Reviewing and refining research..."):
+            refined_bundle = runner.run_refinement_loop(
+                ctx=run_ctx,
+                agent_manager=agent_manager,
+                memory_manager=memory_manager,
+                workflow_tracker=workflow_tracker,
+                initial_content=research_notes,
+                task_description=f"Research on {topic}",
+                loop_config=loop_cfg,
+                on_error=lambda err: st.error(f"Review/Refinement halted: {err}"),
+            )
+        if refined_bundle is None or run_ctx.terminal_status in {
+            "failed",
+            "timed_out",
+            "cancelled",
+        }:
             return
+        refined_notes, review_result, loop_meta = refined_bundle
+        progress.progress(0.8)
         review = _render_review_section(review_result, "Review:")
-
-        refined_notes = _run_agent_step(
-            agent_manager=agent_manager,
-            memory_manager=memory_manager,
-            workflow_tracker=workflow_tracker,
-            workflow_id=workflow_id,
-            task_id=task_id,
-            agent_key="refiner",
-            agent_label="Refiner Agent",
-            spinner_text="Step 4/5: Refining research...",
-            trace_input={"content": research_notes, "feedback": review},
-            execute_fn=lambda a: a.execute(
-                content=research_notes,
-                review_feedback=review,
-                task=f"Research on {topic}",
-            ),
-            progress_bar=progress,
-            progress_value=0.8,
-        )
-        if refined_notes is None:
-            return
         st.subheader("Refined Research Notes:")
+        st.caption(
+            f"Refinement rounds: {loop_meta['rounds_completed']}/{loop_meta['max_rounds']} "
+            f"(stop reason: {loop_meta['stop_reason']})"
+        )
         st.write(refined_notes)
 
         final_report = _run_agent_step(
@@ -627,6 +652,8 @@ def research_workflow(
             ),
             progress_bar=progress,
             progress_value=1.0,
+            runner=runner,
+            run_ctx=run_ctx,
         )
         if final_report is None:
             return
@@ -642,6 +669,7 @@ def research_workflow(
                 workflow_tracker,
                 workflow_id,
                 tool_manager=tool_manager,
+                agent_manager=agent_manager,
                 confirm_execution=confirm_execution,
             )
 
@@ -691,6 +719,8 @@ def coding_workflow(
         )
         combined_context = "\n\n".join(filter(None, [context, tool_ctx]))
         progress = st.progress(0.0)
+        runner, loop_cfg = _get_workflow_controls()
+        run_ctx = runner.create_context(workflow_id, task_id)
 
         plan = _run_agent_step(
             agent_manager=agent_manager,
@@ -707,6 +737,8 @@ def coding_workflow(
             ),
             progress_bar=progress,
             progress_value=0.2,
+            runner=runner,
+            run_ctx=run_ctx,
         )
         if plan is None:
             return
@@ -731,49 +763,39 @@ def coding_workflow(
             ),
             progress_bar=progress,
             progress_value=0.4,
+            runner=runner,
+            run_ctx=run_ctx,
         )
         if code is None:
             return
         st.subheader("Generated Code:")
         st.code(code, language=language)
 
-        review_result = _run_agent_step(
-            agent_manager=agent_manager,
-            memory_manager=memory_manager,
-            workflow_tracker=workflow_tracker,
-            workflow_id=workflow_id,
-            task_id=task_id,
-            agent_key="reviewer",
-            agent_label="Reviewer Agent",
-            spinner_text="Step 3/5: Reviewing code...",
-            trace_input={"content": code},
-            execute_fn=lambda a: a.execute(content=code, task=task),
-            progress_bar=progress,
-            progress_value=0.6,
-        )
-        if review_result is None:
+        with st.spinner("Steps 3-4/5: Reviewing and refining code..."):
+            refined_bundle = runner.run_refinement_loop(
+                ctx=run_ctx,
+                agent_manager=agent_manager,
+                memory_manager=memory_manager,
+                workflow_tracker=workflow_tracker,
+                initial_content=code,
+                task_description=task,
+                loop_config=loop_cfg,
+                on_error=lambda err: st.error(f"Review/Refinement halted: {err}"),
+            )
+        if refined_bundle is None or run_ctx.terminal_status in {
+            "failed",
+            "timed_out",
+            "cancelled",
+        }:
             return
+        refined_code, review_result, loop_meta = refined_bundle
+        progress.progress(0.8)
         review = _render_review_section(review_result, "Code Review:")
-
-        refined_code = _run_agent_step(
-            agent_manager=agent_manager,
-            memory_manager=memory_manager,
-            workflow_tracker=workflow_tracker,
-            workflow_id=workflow_id,
-            task_id=task_id,
-            agent_key="refiner",
-            agent_label="Refiner Agent",
-            spinner_text="Step 4/5: Refining code...",
-            trace_input={"content": code, "feedback": review},
-            execute_fn=lambda a: a.execute(
-                content=code, review_feedback=review, task=task
-            ),
-            progress_bar=progress,
-            progress_value=0.8,
-        )
-        if refined_code is None:
-            return
         st.subheader("Refined Code:")
+        st.caption(
+            f"Refinement rounds: {loop_meta['rounds_completed']}/{loop_meta['max_rounds']} "
+            f"(stop reason: {loop_meta['stop_reason']})"
+        )
         st.code(refined_code, language=language)
 
         final_report = _run_agent_step(
@@ -791,6 +813,8 @@ def coding_workflow(
             ),
             progress_bar=progress,
             progress_value=1.0,
+            runner=runner,
+            run_ctx=run_ctx,
         )
         if final_report is None:
             return
@@ -806,6 +830,7 @@ def coding_workflow(
                 workflow_tracker,
                 workflow_id,
                 tool_manager=tool_manager,
+                agent_manager=agent_manager,
                 confirm_execution=confirm_execution,
             )
 
@@ -857,6 +882,8 @@ def planning_workflow(
         )
         combined_context = "\n\n".join(filter(None, [context, tool_ctx]))
         progress = st.progress(0.0)
+        runner, loop_cfg = _get_workflow_controls()
+        run_ctx = runner.create_context(workflow_id, task_id)
 
         plan = _run_agent_step(
             agent_manager=agent_manager,
@@ -874,6 +901,8 @@ def planning_workflow(
             ),
             progress_bar=progress,
             progress_value=0.2,
+            runner=runner,
+            run_ctx=run_ctx,
         )
         if plan is None:
             return
@@ -895,49 +924,39 @@ def planning_workflow(
             ),
             progress_bar=progress,
             progress_value=0.4,
+            runner=runner,
+            run_ctx=run_ctx,
         )
         if research_notes is None:
             return
         st.subheader("Research Notes:")
         st.write(research_notes)
 
-        review_result = _run_agent_step(
-            agent_manager=agent_manager,
-            memory_manager=memory_manager,
-            workflow_tracker=workflow_tracker,
-            workflow_id=workflow_id,
-            task_id=task_id,
-            agent_key="reviewer",
-            agent_label="Reviewer Agent",
-            spinner_text="Step 3/5: Reviewing plan...",
-            trace_input={"content": plan},
-            execute_fn=lambda a: a.execute(content=plan, task=f"Project: {project}"),
-            progress_bar=progress,
-            progress_value=0.6,
-        )
-        if review_result is None:
+        with st.spinner("Steps 3-4/5: Reviewing and refining plan..."):
+            refined_bundle = runner.run_refinement_loop(
+                ctx=run_ctx,
+                agent_manager=agent_manager,
+                memory_manager=memory_manager,
+                workflow_tracker=workflow_tracker,
+                initial_content=plan,
+                task_description=f"Project: {project}",
+                loop_config=loop_cfg,
+                on_error=lambda err: st.error(f"Review/Refinement halted: {err}"),
+            )
+        if refined_bundle is None or run_ctx.terminal_status in {
+            "failed",
+            "timed_out",
+            "cancelled",
+        }:
             return
+        refined_plan, review_result, loop_meta = refined_bundle
+        progress.progress(0.8)
         review = _render_review_section(review_result, "Plan Review:")
-
-        refined_plan = _run_agent_step(
-            agent_manager=agent_manager,
-            memory_manager=memory_manager,
-            workflow_tracker=workflow_tracker,
-            workflow_id=workflow_id,
-            task_id=task_id,
-            agent_key="refiner",
-            agent_label="Refiner Agent",
-            spinner_text="Step 4/5: Refining plan...",
-            trace_input={"content": plan, "feedback": review},
-            execute_fn=lambda a: a.execute(
-                content=plan, review_feedback=review, task=f"Project: {project}"
-            ),
-            progress_bar=progress,
-            progress_value=0.8,
-        )
-        if refined_plan is None:
-            return
         st.subheader("Refined Project Plan:")
+        st.caption(
+            f"Refinement rounds: {loop_meta['rounds_completed']}/{loop_meta['max_rounds']} "
+            f"(stop reason: {loop_meta['stop_reason']})"
+        )
         st.write(refined_plan)
 
         final_report = _run_agent_step(
@@ -958,6 +977,8 @@ def planning_workflow(
             ),
             progress_bar=progress,
             progress_value=1.0,
+            runner=runner,
+            run_ctx=run_ctx,
         )
         if final_report is None:
             return
@@ -973,6 +994,7 @@ def planning_workflow(
                 workflow_tracker,
                 workflow_id,
                 tool_manager=tool_manager,
+                agent_manager=agent_manager,
                 confirm_execution=confirm_execution,
             )
 
@@ -1011,46 +1033,35 @@ def review_workflow(
             task or "Content Review", "review", {"criteria": criteria}
         )
         progress = st.progress(0.0)
+        runner, loop_cfg = _get_workflow_controls()
+        run_ctx = runner.create_context(workflow_id, task_id)
 
-        review_result = _run_agent_step(
-            agent_manager=agent_manager,
-            memory_manager=memory_manager,
-            workflow_tracker=workflow_tracker,
-            workflow_id=workflow_id,
-            task_id=task_id,
-            agent_key="reviewer",
-            agent_label="Reviewer Agent",
-            spinner_text="Step 1/3: Reviewing content...",
-            trace_input={"content": content},
-            execute_fn=lambda a: a.execute(
-                content=content, task=task, criteria=criteria
-            ),
-            progress_bar=progress,
-            progress_value=0.33,
-        )
-        if review_result is None:
+        with st.spinner("Steps 1-2/3: Reviewing and refining content..."):
+            refined_bundle = runner.run_refinement_loop(
+                ctx=run_ctx,
+                agent_manager=agent_manager,
+                memory_manager=memory_manager,
+                workflow_tracker=workflow_tracker,
+                initial_content=content,
+                task_description=task or "Content Review",
+                criteria=criteria,
+                loop_config=loop_cfg,
+                on_error=lambda err: st.error(f"Review/Refinement halted: {err}"),
+            )
+        if refined_bundle is None or run_ctx.terminal_status in {
+            "failed",
+            "timed_out",
+            "cancelled",
+        }:
             return
+        refined_content, review_result, loop_meta = refined_bundle
+        progress.progress(0.66)
         review = _render_review_section(review_result, "Review:")
-
-        refined_content = _run_agent_step(
-            agent_manager=agent_manager,
-            memory_manager=memory_manager,
-            workflow_tracker=workflow_tracker,
-            workflow_id=workflow_id,
-            task_id=task_id,
-            agent_key="refiner",
-            agent_label="Refiner Agent",
-            spinner_text="Step 2/3: Refining content based on review...",
-            trace_input={"content": content, "feedback": review},
-            execute_fn=lambda a: a.execute(
-                content=content, review_feedback=review, task=task
-            ),
-            progress_bar=progress,
-            progress_value=0.66,
-        )
-        if refined_content is None:
-            return
         st.subheader("Refined Content:")
+        st.caption(
+            f"Refinement rounds: {loop_meta['rounds_completed']}/{loop_meta['max_rounds']} "
+            f"(stop reason: {loop_meta['stop_reason']})"
+        )
         st.write(refined_content)
 
         final_report = _run_agent_step(
@@ -1070,6 +1081,8 @@ def review_workflow(
             ),
             progress_bar=progress,
             progress_value=1.0,
+            runner=runner,
+            run_ctx=run_ctx,
         )
         if final_report is None:
             return
@@ -1085,6 +1098,7 @@ def review_workflow(
                 workflow_tracker,
                 workflow_id,
                 tool_manager=tool_manager,
+                agent_manager=agent_manager,
                 confirm_execution=confirm_execution,
             )
 
@@ -1093,9 +1107,10 @@ def display_dashboard(
     workflow_tracker: WorkflowTracker,
     workflow_id: str,
     tool_manager: Optional[ToolManager] = None,
+    agent_manager: Optional[AgentManager] = None,
     confirm_execution: bool = True,
 ) -> None:
-    """Display execution dashboard with workflow tracking, five-pillar metrics, and audit export."""
+    """Display execution dashboard with workflow tracking, resilience telemetry, and audit export."""
     st.divider()
     st.subheader("Execution Dashboard")
 
@@ -1116,7 +1131,7 @@ def display_dashboard(
         security_checks={
             "secret_redaction_active": True,
             "path_boundary_enforced": True,
-            "blocked_security_violations": 0,
+            "blocked_security_violations": tool_metrics.get("validation_failures", 0),
         },
         tool_metrics=tool_metrics,
     )
@@ -1129,6 +1144,8 @@ def display_dashboard(
         "Success Rate",
         f"{summary['successful_executions']}/{summary['agent_count']}",
     )
+    if workflow.get("metadata", {}).get("termination_reason"):
+        st.warning(f"Termination Reason: {workflow['metadata']['termination_reason']}")
 
     st.subheader("Five-Pillar Engineering Indicators")
     p_cols = st.columns(5)
@@ -1158,15 +1175,23 @@ def display_dashboard(
         f"{pillars['efficiency']['tool_cache_hits']} cache hits",
     )
 
+    if agent_manager is not None:
+        snapshots = agent_manager.circuit_registry.get_all_snapshots()
+        if snapshots:
+            with st.expander("Circuit Breaker & Resilience Telemetry", expanded=False):
+                st.json({"circuit_breakers": snapshots, "tool_metrics": tool_metrics})
+
     st.subheader("Agent Execution Order")
     execution_order = summary.get("execution_order", [])
     st.write(" -> ".join(execution_order))
 
     st.subheader("Execution Traces")
     for i, trace in enumerate(workflow["execution_traces"], 1):
+        attempt_info = f", attempt {trace.get('attempt', 1)}"
         with st.expander(
-            f"{i}. {trace['agent_name']} ({float(trace.get('duration') or 0):.3f}s)"
+            f"{i}. {trace['agent_name']} ({float(trace.get('duration') or 0):.3f}s{attempt_info})"
         ):
+            st.write(f"**Step ID:** `{trace.get('step_id', 'n/a')}`")
             st.write(f"**Status:** {'Success' if trace['success'] else 'Failed'}")
             st.write(f"**Duration:** {float(trace.get('duration') or 0):.3f}s")
             if trace.get("metadata", {}).get("evaluation_scores"):

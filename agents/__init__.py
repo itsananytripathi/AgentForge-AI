@@ -1,6 +1,8 @@
 # agents/__init__.py
 
-from typing import Dict
+from typing import Dict, Optional
+
+from resilience import CircuitBreakerRegistry, ResilienceConfig
 
 from .agent_base import AgentBase
 from .coder_agent import CoderAgent
@@ -12,9 +14,20 @@ from .reviewer_agent import ReviewerAgent
 
 
 class AgentManager:
-    """Registry and coordinator for specialized AgentForge-AI agents."""
+    """Registry and coordinator for specialized AgentForge-AI agents with shared resilience."""
 
-    def __init__(self, max_retries: int = 3, verbose: bool = True):
+    def __init__(
+        self,
+        max_retries: int = 3,
+        verbose: bool = True,
+        circuit_registry: Optional[CircuitBreakerRegistry] = None,
+        resilience_config: Optional[ResilienceConfig] = None,
+    ):
+        self.resilience_config = resilience_config or ResilienceConfig.from_env()
+        self.circuit_registry = circuit_registry or CircuitBreakerRegistry()
+        openai_breaker = self.circuit_registry.get_or_create(
+            "openai", self.resilience_config.get_breaker_config("openai")
+        )
         self.agents: Dict[str, AgentBase] = {
             "planner": PlannerAgent(max_retries=max_retries, verbose=verbose),
             "research": ResearchAgent(max_retries=max_retries, verbose=verbose),
@@ -23,6 +36,8 @@ class AgentManager:
             "refiner": RefinerAgent(max_retries=max_retries, verbose=verbose),
             "report": ReportAgent(max_retries=max_retries, verbose=verbose),
         }
+        for agent in self.agents.values():
+            agent.circuit_breaker = openai_breaker
 
     def get_agent(self, agent_name: str) -> AgentBase:
         """Retrieve a registered agent by key name."""

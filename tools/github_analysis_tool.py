@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Union
 
 import requests
 
+from resilience.retry import classify_exception
 from utils.logger import sanitize_sensitive_data
 
 
@@ -22,12 +23,15 @@ class GitHubAnalysisTool:
         if api_token:
             self.headers["Authorization"] = f"token {api_token}"
 
-    def analyze_repository(self, repo_url: str) -> Dict[str, Any]:
+    def analyze_repository(
+        self, repo_url: str, timeout: float = 10.0
+    ) -> Dict[str, Any]:
         """
         Analyze a GitHub repository.
 
         Args:
             repo_url: GitHub repository URL
+            timeout: HTTP request timeout per API call in seconds
 
         Returns:
             Dictionary with repository analysis
@@ -39,6 +43,7 @@ class GitHubAnalysisTool:
                     "success": False,
                     "error": "Invalid GitHub repository URL",
                     "analysis": None,
+                    "retryable": False,
                 }
 
             owner, repo = match.groups()
@@ -47,15 +52,16 @@ class GitHubAnalysisTool:
                     "success": False,
                     "error": "Invalid GitHub repository URL",
                     "analysis": None,
+                    "retryable": False,
                 }
 
-            repo_info = self._get_repo_info(owner, repo)
+            repo_info = self._get_repo_info(owner, repo, timeout=timeout)
             if not repo_info["success"]:
                 return repo_info
 
-            languages = self._get_repo_languages(owner, repo)
-            commits = self._get_recent_commits(owner, repo)
-            contributors = self._get_contributors(owner, repo)
+            languages = self._get_repo_languages(owner, repo, timeout=timeout)
+            commits = self._get_recent_commits(owner, repo, timeout=timeout)
+            contributors = self._get_contributors(owner, repo, timeout=timeout)
 
             repo_data = repo_info["data"]
             return {
@@ -76,31 +82,47 @@ class GitHubAnalysisTool:
             }
 
         except Exception as e:
+            classification = classify_exception(e)
             return {
                 "success": False,
                 "error": sanitize_sensitive_data(str(e)),
                 "analysis": None,
+                "error_category": classification.category.value,
+                "retryable": classification.retryable,
+                "retry_after_seconds": classification.retry_after_seconds,
+                "status_code": classification.status_code,
+                "uncertain": classification.uncertain_outcome,
             }
 
-    def _get_repo_info(self, owner: str, repo: str) -> Dict[str, Any]:
+    def _get_repo_info(
+        self, owner: str, repo: str, timeout: float = 10.0
+    ) -> Dict[str, Any]:
         """Get basic repository information."""
         try:
             url = f"{self.api_base}/repos/{owner}/{repo}"
-            response = requests.get(url, headers=self.headers, timeout=10)
+            response = requests.get(url, headers=self.headers, timeout=timeout)
             response.raise_for_status()
             return {"success": True, "data": response.json()}
         except Exception as e:
+            classification = classify_exception(e)
             return {
                 "success": False,
                 "error": sanitize_sensitive_data(str(e)),
                 "data": None,
+                "error_category": classification.category.value,
+                "retryable": classification.retryable,
+                "retry_after_seconds": classification.retry_after_seconds,
+                "status_code": classification.status_code,
+                "uncertain": classification.uncertain_outcome,
             }
 
-    def _get_repo_languages(self, owner: str, repo: str) -> Dict[str, int]:
+    def _get_repo_languages(
+        self, owner: str, repo: str, timeout: float = 10.0
+    ) -> Dict[str, int]:
         """Get repository languages."""
         try:
             url = f"{self.api_base}/repos/{owner}/{repo}/languages"
-            response = requests.get(url, headers=self.headers, timeout=10)
+            response = requests.get(url, headers=self.headers, timeout=timeout)
             response.raise_for_status()
             data: Dict[str, int] = response.json()
             return data
@@ -108,12 +130,12 @@ class GitHubAnalysisTool:
             return {}
 
     def _get_recent_commits(
-        self, owner: str, repo: str, count: int = 5
+        self, owner: str, repo: str, count: int = 5, timeout: float = 10.0
     ) -> List[Dict[str, Any]]:
         """Get recent commits."""
         try:
             url = f"{self.api_base}/repos/{owner}/{repo}/commits?per_page={count}"
-            response = requests.get(url, headers=self.headers, timeout=10)
+            response = requests.get(url, headers=self.headers, timeout=timeout)
             response.raise_for_status()
             commits = response.json()
             return [
@@ -129,12 +151,12 @@ class GitHubAnalysisTool:
             return []
 
     def _get_contributors(
-        self, owner: str, repo: str, count: int = 10
+        self, owner: str, repo: str, count: int = 10, timeout: float = 10.0
     ) -> List[Dict[str, Any]]:
         """Get repository contributors."""
         try:
             url = f"{self.api_base}/repos/{owner}/{repo}/contributors?per_page={count}"
-            response = requests.get(url, headers=self.headers, timeout=10)
+            response = requests.get(url, headers=self.headers, timeout=timeout)
             response.raise_for_status()
             contributors = response.json()
             return [
@@ -153,6 +175,7 @@ class GitHubAnalysisTool:
         sort: str = "stars",
         order: str = "desc",
         per_page: int = 10,
+        timeout: float = 10.0,
     ) -> Dict[str, Any]:
         """
         Search for GitHub repositories.
@@ -162,6 +185,7 @@ class GitHubAnalysisTool:
             sort: Sort field (stars, forks, updated)
             order: Sort order (asc, desc)
             per_page: Number of results per page
+            timeout: HTTP request timeout in seconds
 
         Returns:
             Dictionary with search results
@@ -171,6 +195,7 @@ class GitHubAnalysisTool:
                 "success": False,
                 "error": "Query must not be empty",
                 "repositories": [],
+                "retryable": False,
             }
 
         try:
@@ -182,7 +207,7 @@ class GitHubAnalysisTool:
                 "per_page": max(1, min(int(per_page), 50)),
             }
             response = requests.get(
-                url, headers=self.headers, params=params, timeout=10
+                url, headers=self.headers, params=params, timeout=timeout
             )
             response.raise_for_status()
 
@@ -210,8 +235,14 @@ class GitHubAnalysisTool:
             }
 
         except Exception as e:
+            classification = classify_exception(e)
             return {
                 "success": False,
                 "error": sanitize_sensitive_data(str(e)),
                 "repositories": [],
+                "error_category": classification.category.value,
+                "retryable": classification.retryable,
+                "retry_after_seconds": classification.retry_after_seconds,
+                "status_code": classification.status_code,
+                "uncertain": classification.uncertain_outcome,
             }
