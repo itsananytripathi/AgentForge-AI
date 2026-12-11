@@ -5,6 +5,7 @@ from typing import Any, Dict, Optional
 
 import requests
 
+from resilience.retry import classify_exception
 from utils.logger import sanitize_sensitive_data
 
 
@@ -20,13 +21,16 @@ class WebSearchTool:
         """Strip control characters and normalize whitespace in search queries."""
         return re.sub(r"[\x00-\x1f\x7f]", "", query).strip()
 
-    def search(self, query: str, max_results: int = 5) -> Dict[str, Any]:
+    def search(
+        self, query: str, max_results: int = 5, timeout: float = 10.0
+    ) -> Dict[str, Any]:
         """
         Perform a web search.
 
         Args:
             query: Search query string
             max_results: Maximum number of results to return (clamped to 1..20)
+            timeout: HTTP request timeout in seconds
 
         Returns:
             Dictionary with search results
@@ -38,6 +42,7 @@ class WebSearchTool:
                 "error": "Search query must not be empty",
                 "query": query,
                 "results": [],
+                "retryable": False,
             }
 
         bounded_max = max(1, min(int(max_results), 20))
@@ -48,7 +53,7 @@ class WebSearchTool:
                 "format": "json",
             }
 
-            response = requests.get(self.search_url, params=params, timeout=10)
+            response = requests.get(self.search_url, params=params, timeout=timeout)
             response.raise_for_status()
 
             data = response.json()
@@ -76,11 +81,17 @@ class WebSearchTool:
             }
 
         except Exception as e:
+            classification = classify_exception(e)
             return {
                 "success": False,
                 "error": sanitize_sensitive_data(str(e)),
                 "query": clean_query,
                 "results": [],
+                "error_category": classification.category.value,
+                "retryable": classification.retryable,
+                "retry_after_seconds": classification.retry_after_seconds,
+                "status_code": classification.status_code,
+                "uncertain": classification.uncertain_outcome,
             }
 
     def search_with_context(self, query: str, context: str = "") -> Dict[str, Any]:

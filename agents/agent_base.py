@@ -5,11 +5,21 @@ import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from dotenv import load_dotenv
 from openai import OpenAI
 
+from resilience import (
+    ACTIVE_DEADLINE_MONOTONIC,
+    ACTIVE_RETRY_BUDGET,
+    CircuitBreaker,
+    CircuitBreakerOpenError,
+    RetryBudget,
+    RetryCallTelemetry,
+    RetryPolicy,
+    execute_with_retry,
+)
 from utils.logger import logger, sanitize_sensitive_data
 
 # Load environment variables from .env if present
@@ -67,6 +77,8 @@ class AgentBase(ABC):
         timeout_seconds: float = 30.0,
         retry_backoff_seconds: float = 0.25,
         model: str = "gpt-4o",
+        circuit_breaker: Optional[CircuitBreaker] = None,
+        retry_policy: Optional[RetryPolicy] = None,
     ) -> None:
         self.name = name
         self.config = AgentExecutionConfig(
@@ -80,6 +92,15 @@ class AgentBase(ABC):
         self.max_retries = self.config.max_retries
         self.verbose = self.config.verbose
         self.max_input_chars = self.config.max_input_chars
+        self.circuit_breaker = circuit_breaker
+        self.retry_policy = retry_policy or RetryPolicy(
+            max_attempts=self.config.max_retries,
+            base_delay_seconds=self.config.retry_backoff_seconds,
+            max_delay_seconds=max(2.0, self.config.retry_backoff_seconds * 8.0),
+            jitter_ratio=0.25,
+            timeout_seconds=self.config.timeout_seconds,
+        )
+        self.last_call_telemetry: Optional[Dict[str, Any]] = None
 
     @abstractmethod
     def execute(self, *args: Any, **kwargs: Any) -> Any:
@@ -158,6 +179,33 @@ class AgentBase(ABC):
             return content_attr
         return str(response)
 
+    @staticmethod
+    def _extract_token_usage(response: Any) -> Optional[Dict[str, int]]:
+        """Safely extract numeric token usage counters when reported by the provider."""
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return None
+        prompt_tokens = getattr(usage, "prompt_tokens", None)
+        completion_tokens = getattr(usage, "completion_tokens", None)
+        total_tokens = getattr(usage, "total_tokens", None)
+        if not (
+            isinstance(prompt_tokens, int)
+            and not isinstance(prompt_tokens, bool)
+            and isinstance(completion_tokens, int)
+            and not isinstance(completion_tokens, bool)
+        ):
+            return None
+        resolved_total = (
+            total_tokens
+            if isinstance(total_tokens, int) and not isinstance(total_tokens, bool)
+            else prompt_tokens + completion_tokens
+        )
+        return {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": resolved_total,
+        }
+
     def _validate_messages(self, messages: List[Dict[str, str]]) -> None:
         """Verify chat message payload structure before dispatching to OpenAI."""
         if not messages:
@@ -176,12 +224,24 @@ class AgentBase(ABC):
         temperature: float = 0.7,
         max_tokens: int = 150,
         timeout: Optional[float] = None,
+        retry_budget: Optional[RetryBudget] = None,
+        circuit_breaker: Optional[CircuitBreaker] = None,
+        deadline_monotonic: Optional[float] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> str:
-        """Execute an OpenAI completion with validation, mock support, backoff retries, and secret redaction."""
+        """Execute an OpenAI completion via centralized retry, breaker, and budget controls."""
         self._validate_messages(messages)
 
         if os.getenv("AGENTFORGE_MOCK_LLM") == "1":
             logger.info(f"[{self.name}] Returning deterministic mock LLM response.")
+            self.last_call_telemetry = {
+                "attempts": 1,
+                "retries_used": 0,
+                "total_backoff_seconds": 0.0,
+                "succeeded": True,
+                "mocked": True,
+                "token_usage": None,
+            }
             return (
                 f"[{self.name}] Simulated output for validation.\n\n"
                 "ACCURACY_SCORE: 0.90\n"
@@ -197,46 +257,100 @@ class AgentBase(ABC):
 
         request_timeout = timeout or self.config.timeout_seconds
         client = self._create_client(api_key=api_key, timeout=request_timeout)
-        last_error: Optional[str] = None
-
-        for attempt in range(1, self.config.max_retries + 1):
-            try:
-                if self.config.verbose:
-                    logger.info(
-                        f"[{self.name}] Dispatching {len(messages)} message(s) (attempt {attempt}/{self.config.max_retries})."
-                    )
-                    for msg in messages:
-                        logger.debug(
-                            f"  {msg.get('role', 'user')}: {sanitize_sensitive_data(msg.get('content', ''))}"
-                        )
-
-                response = client.chat.completions.create(
-                    model=self.config.model,
-                    messages=messages,  # type: ignore[arg-type]
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    timeout=request_timeout,
-                )
-                result_text = self._normalize_response(response)
-                if self.config.verbose:
-                    logger.info(
-                        f"[{self.name}] Received response ({len(result_text)} chars)."
-                    )
-                return result_text
-            except Exception as exc:
-                last_error = sanitize_sensitive_data(str(exc))
-                logger.error(
-                    f"[{self.name}] OpenAI request failed on attempt {attempt}/{self.config.max_retries}: {last_error}"
-                )
-                if (
-                    attempt < self.config.max_retries
-                    and self.config.retry_backoff_seconds > 0
-                ):
-                    delay = min(
-                        2.0, self.config.retry_backoff_seconds * (2 ** (attempt - 1))
-                    )
-                    time.sleep(delay)
-
-        raise AgentError(
-            f"[{self.name}] Failed to obtain OpenAI response after {self.config.max_retries} attempt(s): {last_error}"
+        active_budget = (
+            retry_budget if retry_budget is not None else ACTIVE_RETRY_BUDGET.get()
         )
+        active_deadline = (
+            deadline_monotonic
+            if deadline_monotonic is not None
+            else ACTIVE_DEADLINE_MONOTONIC.get()
+        )
+        active_breaker = (
+            circuit_breaker if circuit_breaker is not None else self.circuit_breaker
+        )
+        policy = RetryPolicy(
+            max_attempts=self.config.max_retries,
+            base_delay_seconds=self.config.retry_backoff_seconds,
+            max_delay_seconds=max(2.0, self.config.retry_backoff_seconds * 8.0),
+            jitter_ratio=self.retry_policy.jitter_ratio,
+            timeout_seconds=request_timeout,
+            max_retry_after_seconds=self.retry_policy.max_retry_after_seconds,
+        )
+
+        telemetry = RetryCallTelemetry()
+        captured_usage: Optional[Dict[str, int]] = None
+
+        def _invoke(attempt: int) -> str:
+            nonlocal captured_usage
+            if self.config.verbose:
+                logger.info(
+                    f"[{self.name}] Dispatching {len(messages)} message(s) "
+                    f"(attempt {attempt}/{policy.max_attempts})."
+                )
+                for msg in messages:
+                    logger.debug(
+                        f"  {msg.get('role', 'user')}: {sanitize_sensitive_data(msg.get('content', ''))}"
+                    )
+
+            response = client.chat.completions.create(
+                model=self.config.model,
+                messages=messages,  # type: ignore[arg-type]
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=request_timeout,
+            )
+            captured_usage = self._extract_token_usage(response)
+            result_text = self._normalize_response(response)
+            if self.config.verbose:
+                logger.info(
+                    f"[{self.name}] Received response ({len(result_text)} chars)."
+                )
+            return result_text
+
+        try:
+            result = execute_with_retry(
+                f"{self.name}.openai",
+                _invoke,
+                policy=policy,
+                is_idempotent=True,
+                retry_budget=active_budget,
+                circuit_breaker=active_breaker,
+                deadline_monotonic=active_deadline,
+                sleep_fn=sleep_fn,
+                telemetry=telemetry,
+            )
+            self.last_call_telemetry = {
+                "attempts": telemetry.attempts,
+                "retries_used": telemetry.retries_used,
+                "total_backoff_seconds": round(telemetry.total_backoff_seconds, 4),
+                "succeeded": True,
+                "mocked": False,
+                "token_usage": captured_usage,
+            }
+            return result
+        except CircuitBreakerOpenError:
+            self.last_call_telemetry = {
+                "attempts": telemetry.attempts,
+                "retries_used": telemetry.retries_used,
+                "total_backoff_seconds": round(telemetry.total_backoff_seconds, 4),
+                "succeeded": False,
+                "failure_category": telemetry.failure_category,
+                "circuit_rejected": True,
+                "token_usage": None,
+            }
+            raise
+        except Exception as exc:
+            self.last_call_telemetry = {
+                "attempts": telemetry.attempts,
+                "retries_used": telemetry.retries_used,
+                "total_backoff_seconds": round(telemetry.total_backoff_seconds, 4),
+                "succeeded": False,
+                "failure_category": telemetry.failure_category,
+                "budget_exhausted": telemetry.budget_exhausted,
+                "uncertain_outcome": telemetry.uncertain_outcome,
+                "token_usage": None,
+            }
+            safe_err = sanitize_sensitive_data(str(exc))
+            raise AgentError(
+                f"[{self.name}] Failed to obtain OpenAI response after {telemetry.attempts} attempt(s): {safe_err}"
+            ) from exc
