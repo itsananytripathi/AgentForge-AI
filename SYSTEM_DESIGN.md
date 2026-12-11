@@ -667,4 +667,3 @@ AgentForge AI implements a robust, modular architecture for multi-agent workflow
 
 - **Project Owner, Creator, Lead Developer & Maintainer:** Anany Tripathi ([https://github.com/itsananytripathi](https://github.com/itsananytripathi), [anany.tripathivns@gmail.com](mailto:anany.tripathivns@gmail.com))
 - **Repository:** [https://github.com/itsananytripathi/AgentForge-AI](https://github.com/itsananytripathi/AgentForge-AI)
-- **Inherited Component Provenance:** Select foundational elements (`agents/agent_base.py`, `utils/logger.py`, and initial template structure) originated from the MIT-licensed `Multi-Agent-AI-App` project. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices.

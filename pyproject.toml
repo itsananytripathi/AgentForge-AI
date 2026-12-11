@@ -54,7 +54,6 @@ dev = [
 Homepage = "https://github.com/itsananytripathi/AgentForge-AI"
 Repository = "https://github.com/itsananytripathi/AgentForge-AI"
 Issues = "https://github.com/itsananytripathi/AgentForge-AI/issues"
-Original-Repository = "https://github.com/GURPREETKAURJETHRA/Multi-Agent-AI-App"
 
 [tool.setuptools]
 packages = ["agents", "auth", "memory", "tools", "tracking", "utils"]

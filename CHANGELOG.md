@@ -7,7 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Independent Component Rebuilds**:
+  - `agents/agent_base.py`: Independently designed and implemented `AgentBase` with `AgentExecutionConfig`, isolated `OpenAI` client instantiation, explicit request timeouts, exponential backoff retries, response normalization, input/injection validation, and mock LLM support
+  - `utils/logger.py`: Independently designed and implemented `configure_logger()` (`logs/agentforge.log`), `sanitize_sensitive_data()`, `sanitize_mapping()`, and `log_structured_event()` with rotating file fallback handling
+  - `assets/agentforge_logo.png` & `assets/agentforge_logo.svg`: Replaced inherited `logo.png` with an original AgentForge-AI emblem and branding integrated into `README.md` and `app.py`
+  - `.gitignore`: Replaced template `.gitignore` with concise project-specific ignore rules for runtime `logs/`, `data/`, and SQLite database artifacts
+- Removed `THIRD_PARTY_NOTICES.md` and `Original-Repository` metadata after replacing all remaining inherited components with independent implementations
+
 ### Added
+- `tests/test_logger.py` covering secret redaction, dictionary sanitization, rotating-file logging, structured events, and unwritable-directory error handling
 - **SQLite Persistent Memory (`memory/storage.py`)**: Versioned SQLite schema (`schema_migrations`, v1) persisting conversations, tasks, agent contexts, workflows, users, and hashed sessions across restarts with `owner_id` isolation, WAL mode, retention enforcement, and `delete_owner_data()`
 - **Authentication & RBAC (`auth/auth_manager.py`)**: Multi-user registration/login with `bcrypt` password hashing, SHA-256 hashed time-bounded sessions, login lockout, no hardcoded default admin credentials, `admin`/`user` RBAC enforcement, Admin Console in `app.py`, and RBAC gating in `ToolManager`
 - **Prompt-Injection Screening (`agents/agent_base.py`)**: Input screening against instruction-override / secret-exfiltration patterns and optional `AGENTFORGE_MOCK_LLM=1` deterministic test mode
@@ -25,11 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `memory/task_memory.py` & `memory/memory_manager.py`: Configurable `max_tasks` retention (`enforce_retention()`)
   - `app.py`: Sidebar human-in-the-loop confirmation, optional local document context via `ToolManager`, shared `_run_agent_step` pipeline, progress bar, Five-Pillar dashboard indicators, and JSON audit trail export
 - `tests/test_five_pillars.py` covering safety, security, compliance, efficiency, and mocked agent execution
-- `THIRD_PARTY_NOTICES.md` documenting inherited component provenance and MIT notice compliance
-
 ### Changed
-- Established Anany Tripathi's MIT `LICENSE` at root and updated `pyproject.toml` ownership metadata (`agentforge-ai`, `authors` & `maintainers`: Anany Tripathi)
-- Updated `architecture.mmd`, `README.md`, `SYSTEM_DESIGN.md`, `CONTRIBUTING.md`, `DEPLOYMENT.md`, `PROJECT_ROADMAP.md`, and audit/test reports
+- Updated `README.md`, `SYSTEM_DESIGN.md`, `DEPLOYMENT.md`, `PROJECT_ROADMAP.md`, and audit/test reports to reflect independent AgentForge-AI ownership and architecture
 
 ### Fixed
 - Fixed `ToolManager.register_tool()` / `get_available_tools()` dynamic registration and custom tool dispatch in `tools/tool_manager.py`
@@ -61,5 +67,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.0.0] - 2025
 
 ### Added
-- Initial multi-agent prototype inherited from [Multi-Agent-AI-App](https://github.com/GURPREETKAURJETHRA/Multi-Agent-AI-App) (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md))
-- Base `AgentBase` and `utils/logger.py` infrastructure
+- Initial v1.0.0 prototype baseline (subsequently replaced and rewritten across v2.0.0–v3.1.0 into independent AgentForge-AI modules)

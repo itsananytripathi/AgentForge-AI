@@ -347,7 +347,6 @@ We are currently prioritizing:
 - **Repository:** [https://github.com/itsananytripathi/AgentForge-AI](https://github.com/itsananytripathi/AgentForge-AI)
 - **Issues:** [GitHub Issues](https://github.com/itsananytripathi/AgentForge-AI/issues)
 - **Discussions:** [GitHub Discussions](https://github.com/itsananytripathi/AgentForge-AI/discussions)
-- **Inherited Component Notices:** [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 ---
 

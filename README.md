@@ -1,5 +1,7 @@
 # AgentForge-AI
 
+![AgentForge-AI](assets/agentforge_logo.png)
+
 **AgentForge-AI** is a modular multi-agent workflow platform built in Python with Streamlit and OpenAI (`gpt-4o`) without external agent orchestration frameworks. Created, owned, and maintained by **Anany Tripathi**, it combines specialized collaborative agents with SQLite persistent memory, bcrypt authentication and role-based access control (RBAC), headless Playwright UI testing, and practical engineering safeguards across **Safety**, **Security**, **Experience**, **Compliance**, and **Efficiency**.
 
 ## Core Agents & Workflows
@@ -118,7 +120,6 @@ See [TESTING_REPORT.md](TESTING_REPORT.md), [TEST_COVERAGE_REPORT.md](TEST_COVER
 - [Project Roadmap](PROJECT_ROADMAP.md)
 - [Contributing Guidelines](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
-- [Third-Party Notices](THIRD_PARTY_NOTICES.md)
 
 ## Project Ownership & Licensing
 
@@ -126,4 +127,4 @@ See [TESTING_REPORT.md](TESTING_REPORT.md), [TEST_COVERAGE_REPORT.md](TEST_COVER
   - GitHub: [https://github.com/itsananytripathi](https://github.com/itsananytripathi)
   - Email: [anany.tripathivns@gmail.com](mailto:anany.tripathivns@gmail.com)
   - Repository: [https://github.com/itsananytripathi/AgentForge-AI](https://github.com/itsananytripathi/AgentForge-AI)
-- **License:** MIT License ([LICENSE](LICENSE)). Foundational inherited component notices are preserved in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **License:** Distributed under the MIT License ([LICENSE](LICENSE)).

@@ -8,7 +8,7 @@
 
 ## Executive Summary
 
-Measured statement coverage across the core Python packages (`agents/`, `auth/`, `memory/`, `tools/`, `tracking/`, `utils/`) is **87%** (`1335` statements, `179` missed) with **87/87 tests passing**.
+Measured statement coverage across the core Python packages (`agents/`, `auth/`, `memory/`, `tools/`, `tracking/`, `utils/`) is **87%** (`1406` statements, `184` missed) with **92/92 tests passing**.
 
 ---
 
@@ -17,7 +17,7 @@ Measured statement coverage across the core Python packages (`agents/`, `auth/`,
 | Module | Statements | Missed | Coverage |
 |--------|------------|--------|----------|
 | `agents/__init__.py` | 16 | 0 | 100% |
-| `agents/agent_base.py` | 67 | 10 | 85% |
+| `agents/agent_base.py` | 107 | — | Measured in full `pytest --cov` run |
 | `agents/coder_agent.py` | 20 | 0 | 100% |
 | `agents/planner_agent.py` | 15 | 1 | 93% |
 | `agents/refiner_agent.py` | 18 | 0 | 100% |
@@ -41,8 +41,8 @@ Measured statement coverage across the core Python packages (`agents/`, `auth/`,
 | `tracking/execution_trace.py` | 27 | 0 | 100% |
 | `tracking/workflow_tracker.py` | 97 | 11 | 89% |
 | `utils/__init__.py` | 0 | 0 | 100% |
-| `utils/logger.py` | 21 | 1 | 95% |
-| **TOTAL** | **1335** | **179** | **87%** |
+| `utils/logger.py` | 49 | 2 | 96% |
+| **TOTAL** | **1406** | **184** | **87%** |
 
 ---
 
@@ -50,7 +50,6 @@ Measured statement coverage across the core Python packages (`agents/`, `auth/`,
 
 - Edge SQLite exception branches in `memory/storage.py` (`76%`).
 - Live OpenAI, DuckDuckGo, and GitHub API network responses (mocked in unit/UI tests).
-- Retry exhaustion paths in `AgentBase.call_openai()` across multiple transient API failures.
 
 ---
 

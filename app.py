@@ -332,6 +332,8 @@ def _render_admin_panel(
 
 def main() -> None:
     st.set_page_config(page_title="AgentForge-AI", layout="wide")
+    if os.path.exists("assets/agentforge_logo.png"):
+        st.sidebar.image("assets/agentforge_logo.png", use_container_width=True)
     st.title("AgentForge-AI - Multi-Agent Workflow Platform")
 
     repo = _get_repository()

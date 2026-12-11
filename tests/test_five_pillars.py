@@ -66,18 +66,11 @@ class TestSecurityAndSafety(unittest.TestCase):
     @patch.dict(os.environ, {}, clear=True)
     def test_agent_call_fails_fast_when_api_key_missing(self):
         """AgentBase.call_openai must fail fast without retrying when OPENAI_API_KEY is missing."""
-        import openai
-
-        prev_key = openai.api_key
-        openai.api_key = None
-        try:
-            manager = AgentManager(max_retries=3)
-            planner = manager.get_agent("planner")
-            with self.assertRaises(ValueError) as ctx:
-                planner.execute(task_description="Create a test plan")
-            self.assertIn("OPENAI_API_KEY", str(ctx.exception))
-        finally:
-            openai.api_key = prev_key
+        manager = AgentManager(max_retries=3)
+        planner = manager.get_agent("planner")
+        with self.assertRaises(ValueError) as ctx:
+            planner.execute(task_description="Create a test plan")
+        self.assertIn("OPENAI_API_KEY", str(ctx.exception))
 
 
 class TestToolManagerControls(unittest.TestCase):
@@ -181,8 +174,8 @@ class TestComplianceAndEfficiency(unittest.TestCase):
         self.assertIsNotNone(mm.get_task(t2))
         self.assertIsNotNone(mm.get_task(t3))
 
-    @patch("agents.agent_base.openai.chat.completions.create")
-    def test_reviewer_agent_scores_and_pillar_evaluation(self, mock_create):
+    @patch("agents.agent_base.OpenAI")
+    def test_reviewer_agent_scores_and_pillar_evaluation(self, mock_openai_cls):
         """ReviewerAgent should parse clamped scores and compute five-pillar indicators."""
         mock_msg = Mock()
         mock_msg.content = (
@@ -195,7 +188,9 @@ class TestComplianceAndEfficiency(unittest.TestCase):
         mock_choice.message = mock_msg
         mock_resp = Mock()
         mock_resp.choices = [mock_choice]
-        mock_create.return_value = mock_resp
+        mock_client = Mock()
+        mock_client.chat.completions.create.return_value = mock_resp
+        mock_openai_cls.return_value = mock_client
 
         with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-fake-key-12345"}):
             reviewer = ReviewerAgent()
@@ -223,8 +218,8 @@ class TestComplianceAndEfficiency(unittest.TestCase):
         self.assertEqual(pillars["compliance"]["trace_completeness_ratio"], 1.0)
         self.assertEqual(pillars["efficiency"]["tool_cache_hit_rate"], 0.5)
 
-    @patch("agents.agent_base.openai.chat.completions.create")
-    def test_specialized_agents_mocked_execution(self, mock_create):
+    @patch("agents.agent_base.OpenAI")
+    def test_specialized_agents_mocked_execution(self, mock_openai_cls):
         """Planner, Research, Coder, Refiner, and Report agents should execute cleanly with mocked API."""
         mock_msg = Mock()
         mock_msg.content = "Mocked agent response"
@@ -232,7 +227,9 @@ class TestComplianceAndEfficiency(unittest.TestCase):
         mock_choice.message = mock_msg
         mock_resp = Mock()
         mock_resp.choices = [mock_choice]
-        mock_create.return_value = mock_resp
+        mock_client = Mock()
+        mock_client.chat.completions.create.return_value = mock_resp
+        mock_openai_cls.return_value = mock_client
 
         manager = AgentManager()
         with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-fake-key-12345"}):
@@ -253,7 +250,26 @@ class TestComplianceAndEfficiency(unittest.TestCase):
         self.assertEqual(code, "Mocked agent response")
         self.assertEqual(refined, "Mocked agent response")
         self.assertEqual(report, "Mocked agent response")
-        self.assertEqual(mock_create.call_count, 5)
+        self.assertEqual(mock_client.chat.completions.create.call_count, 5)
+
+    @patch("agents.agent_base.OpenAI")
+    def test_agent_base_retries_and_redacts_error_on_exhaustion(self, mock_openai_cls):
+        """AgentBase must retry configured attempts with timeout and redact secrets on failure."""
+        mock_client = Mock()
+        mock_client.chat.completions.create.side_effect = RuntimeError(
+            "Upstream error using sk-secret-9999999999999"
+        )
+        mock_openai_cls.return_value = mock_client
+
+        manager = AgentManager(max_retries=2)
+        planner = manager.get_agent("planner")
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-fake-key-12345"}):
+            with self.assertRaises(RuntimeError) as ctx:
+                planner.call_openai([{"role": "user", "content": "hello"}], timeout=5.0)
+
+        self.assertEqual(mock_client.chat.completions.create.call_count, 2)
+        self.assertNotIn("sk-secret-9999999999999", str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -387,7 +387,7 @@ bcrypt>=4.0.0
 1. Check Python version (must be 3.8+)
 2. Verify all dependencies installed: `pip install -r requirements.txt`
 3. Check environment variables are set
-4. Review logs: `tail -f logs/multi_agent_system.log`
+4. Review logs: `tail -f logs/agentforge.log`
 
 #### API Key Errors
 
@@ -438,7 +438,7 @@ streamlit run app.py --logger.level=debug
 
 ### Log Location
 
-**Local Deployment:** `logs/multi_agent_system.log`
+**Local Deployment:** `logs/agentforge.log`
 
 **Docker Deployment:** `docker logs agentforge-ai`
 
@@ -453,7 +453,7 @@ streamlit run app.py --logger.level=debug
 **View Logs:**
 ```bash
 # Local
-tail -f logs/multi_agent_system.log
+tail -f logs/agentforge.log
 
 # Docker
 docker logs -f agentforge-ai
@@ -519,7 +519,7 @@ docker system prune -a
 
 **Clean Logs:**
 ```bash
-rm logs/multi_agent_system.log
+rm logs/agentforge.log
 ```
 
 ### Security Updates
@@ -592,7 +592,6 @@ Report issues at: [GitHub Issues](https://github.com/itsananytripathi/AgentForge
 - **Project Owner, Lead Developer & Maintainer:** Anany Tripathi ([https://github.com/itsananytripathi](https://github.com/itsananytripathi))
 - **Email:** [anany.tripathivns@gmail.com](mailto:anany.tripathivns@gmail.com)
 - **Repository:** [https://github.com/itsananytripathi/AgentForge-AI](https://github.com/itsananytripathi/AgentForge-AI)
-- **Inherited Component Notices:** [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 ---
 
